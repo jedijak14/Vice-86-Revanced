@@ -15,20 +15,38 @@
 
 import { clamp, lerp, angleDelta, TAU } from '../core/math.js';
 
-/** m/s. A man walks at 1.4; this is a game, so the walk is quick and the run is a jog. */
-export const WALK_SPEED = 1.65, RUN_SPEED = 4.4, CROUCH_SPEED = 0.95;
-/** Metres: how far a foot is put down before it is refused, and how tall a kerb may be. */
-const REACH = 0.42, STEP_UP = 0.24;
+/** m/s. A man walks at 1.4 and sprints near 7; 4.4 was a jog, and against a 1.65 walk it barely read as
+ *  running at all. The walk is brisk, the run is a sprint (~23 km/h), and an empty tank jogs rather than
+ *  dropping to a walk. */
+export const WALK_SPEED = 1.55, RUN_SPEED = 6.5, JOG_SPEED = 3.4, CROUCH_SPEED = 0.95;
+/** Metres one full cycle of a locomotion clip covers for the player. Running_A is 0.7917 s authored over
+ *  2.35 m (~3 m/s): left at 2.35 m a 6.5 m/s sprint played it at 2.2x, legs spinning under a body they did
+ *  not carry. These keep playback at ~1.15x for the jog and ~1.54x for the sprint (~3.9 footfalls/s). */
+export const RUN_STRIDE = 3.35, JOG_STRIDE = 2.35, WALK_STRIDE = 1.34, SNEAK_STRIDE = 1.4;
+/** Metres: how far a foot is put down before it is refused, how tall a kerb may be, and the longest slice
+ *  of one frame's move a single pair of rays answers for (substepped, as Ocean Drive's walker does). */
+const REACH = 0.42, STEP_UP = 0.24, MOVE_SLICE = 0.2;
 /** Metres a floor may be below the feet before it counts as a step rather than a fall. */
 const GROUND_SNAP = 0.35;
 /** Metres above the floor: the hip a wall is measured at, the chest that steps over it, the eye. */
 const HIP = 0.92, CHEST = 1.32, EYE = 1.68;
 /** Metres: how close to a car the player has to be to get in, and how far the door puts him out. */
 export const BOARD_DISTANCE = 2.4, BOARD_SPEED_LIMIT = 1.5;
-/** Stamina: the drain and refill rates, as a fraction of the tank per second. */
-const RUN_DRAIN = 1 / 13, RUN_FILL = 1 / 9, RUN_RECOVER = 0.25;
-/** The camera hangs this far behind and this far above the feet, pitched down a little. */
-const CAM_BACK = 3.4, CAM_UP = 1.45, CAM_PITCH = -0.10;
+/** Stamina: the drain and refill rates, as a fraction of the tank per second (~18 s of sprint, ~7 s to
+ *  refill). Emptying it costs the sprint until a fifth of the wind is back — about 1.4 s, not a vigil. */
+const RUN_DRAIN = 1 / 18, RUN_FILL = 1 / 7, RUN_RECOVER = 0.2;
+/** The camera hangs this far behind, this far over the right shoulder, and this far above the feet. */
+const CAM_BACK = 3.2, CAM_SIDE = 0.38, CAM_UP = 1.45, CAM_PITCH = -0.10;
+/** Vertical field of view on foot, radians: ~55° at rest, opening ~8° into a full sprint like the chase
+ *  car's lens opens with speed, so the pavement in the corner of the eye says how fast the legs are going. */
+const FOV_TP_REST = 0.96, FOV_TP_RUN = 1.10, FOV_FP_REST = 1.08, FOV_FP_RUN = 1.22;
+/** First-person head bob, metres at walking pace (stride-synced, lowest at each footfall). */
+const HEAD_BOB = 0.022;
+/** Roles `step` owns. Any other `play` is a caller's pose (reaching for a door, sitting down) and holds
+ *  until the caller clears it or the hand asks the legs to move. */
+const LOCO_ROLES = new Set(['idle', 'walk', 'back', 'run', 'sneak', 'swim', 'tread']);
+const DOWN = Object.freeze([0, -1, 0]);
+const NO_STRIDE = Object.freeze({});
 /** Terminal velocity of a man who steps off a first-floor balcony, m/s, and the fall that hurts. */
 const FALL_SPEED = 22, HARD_LAND = 7.5;
 /** Metres a down-cast is sent looking for a floor: enough for a fall to be seen coming, short of the sea bed. */
@@ -84,6 +102,8 @@ export function createFoot(deps = {}) {
   const height = deps.height || 1.78;
   const onLand = deps.onLand || null;
   const cast = [0, 0, 0], dir = [0, 0, 0], out = [0, 0, 0];
+  /** Reused `clear` answer: substepping a sprint asks it several times a frame and allocates nothing. */
+  const wayOut = { room: 0, step: false };
 
   const foot = {
     /** The body's feet, world metres. Read `foot.pos` in place; it is reused. */
@@ -99,6 +119,10 @@ export function createFoot(deps = {}) {
     out: false,
     /** m/s of ground covered last step — what drives the walk cycle (metres, never seconds: animate.js). */
     moving: 0,
+    /** 0..1 of the walk-to-sprint lens opening, eased on ground speed actually made good. */
+    fovV: 0,
+    /** Stride phase (radians) and eased bob amplitude, for the first-person head and a breath in third. */
+    phase: 0, bobAmp: 0, bob: 0,
     grounded: true,
     fall: 0,
     /** The cast's body, or null while the models are not loaded. */
@@ -127,6 +151,10 @@ export function createFoot(deps = {}) {
       foot.yaw = yaw; foot.look.yaw = yaw; foot.look.pitch = CAM_PITCH;
       foot.vel[0] = foot.vel[1] = foot.vel[2] = 0;
       foot.moving = 0; foot.grounded = true; foot.fall = 0; foot.near = null;
+      // Being set down ends whatever pose the old place was holding (a car door's sit-down above all):
+      // the body's owner calls role('idle') after this, and the next step takes its cue from the legs.
+      foot.role = null;
+      foot.fovV = 0; foot.phase = 0; foot.bobAmp = 0; foot.bob = 0;
       if (foot.person) foot.person.place(x, y, z, yaw);
       return foot;
     },
@@ -159,6 +187,7 @@ export function createFoot(deps = {}) {
         crowd.handPersonBack({ person, character: foot.characterIndex, wardrobe: foot.wardrobe });
       } else person.remove();
       foot.borrowed = false;
+      foot.role = null;
     },
 
     /**
@@ -170,23 +199,26 @@ export function createFoot(deps = {}) {
      * @param {number} want metres along it this step, signed
      */
     clear(axis, want, max = REACH) {
-      if (!physics || typeof physics.raycast !== 'function') return { room: want, step: false };
+      wayOut.step = false;
+      if (!physics || typeof physics.raycast !== 'function') { wayOut.room = want; return wayOut; }
       const len = Math.min(Math.abs(want), max), sign = Math.sign(want);
       const other = axis ? 0 : 2;                       // the axis we are *not* moving along
       cast[axis] = foot.pos[axis]; cast[other] = foot.pos[other];
       cast[1] = foot.pos[1] + HIP;
       dir[axis] = sign; dir[1] = 0; dir[other] = 0;
       const hit = foot.blocked(cast, dir, len);
-      // The offer is the step, never more: a ray that finds a wall two streets away is not permission to
-      // walk there in one frame. `room` is the step with whatever part of it the obstacle takes away.
+      // The offer is the slice, never more: a ray that finds a wall two streets away is not permission to
+      // walk there in one frame. `room` is the slice with whatever part of it the obstacle takes away.
       const room = hit < 0 ? len : Math.min(len, Math.max(0, hit - 0.3));
-      if (room > 1e-4) return { room: room * sign, step: false };
-      if (!foot.grounded) return { room: 0, step: false };
+      if (room > 1e-4) { wayOut.room = room * sign; return wayOut; }
+      wayOut.room = 0;
+      if (!foot.grounded) return wayOut;
       // Blocked at the hip and clear at the head is a step, not a wall: a kerb, the lip of a drain, a
       // kerbside bollard. The foot goes over it and `step` tells the caller to lift the body with it.
       cast[1] = foot.pos[1] + CHEST + STEP_UP;
-      if (foot.blocked(cast, dir, len) >= 0) return { room: 0, step: false };
-      return { room: Math.min(len, 0.32) * sign, step: true };
+      if (foot.blocked(cast, dir, len) >= 0) return wayOut;
+      wayOut.room = Math.min(len, 0.32) * sign; wayOut.step = true;
+      return wayOut;
     },
 
     /**
@@ -200,9 +232,10 @@ export function createFoot(deps = {}) {
       return hit.hit && hit.dist <= len + 0.3 ? hit.dist : -1;
     },
 
-    /** Plays a clip through the crowd's own role names, so the player and the pavement share a vocabulary. */
+    /** Plays a clip through the crowd's own role names, so the player and the pavement share a vocabulary.
+     *  `options.stride` overrides the role's crowd cycle length for this body only (see RUN_STRIDE). */
     play(name, options = {}) {
-      foot.role = name ? { name, options } : null;
+      foot.role = name ? { name, options: { ...options } } : null;
       if (foot.person) foot.person.role(name, options);
       return foot;
     },
@@ -234,8 +267,12 @@ export function createFoot(deps = {}) {
       else if (foot.out && foot.stamina >= RUN_RECOVER) foot.out = false;
 
       const wade = foot.swimming;                    // one step old: the depth is measured below, last frame
+      // Holding run on an empty tank jogs. Before, an empty tank took the run key as a walk key: every
+      // 13 s the man dropped from 4.4 to 1.65 m/s for over two seconds, then sprinted for three — once the
+      // first tank was gone that cycle averaged ~3.3 m/s with the key held down, and it felt broken.
+      const winded = want > 0 && foot.gait === 0;
       const speed = wade ? (foot.gait > 0 ? SWIM_RUN : SWIM_SPEED)
-        : foot.gait > 0 ? RUN_SPEED : foot.gait < 0 ? CROUCH_SPEED : WALK_SPEED;
+        : foot.gait > 0 ? RUN_SPEED : winded ? JOG_SPEED : foot.gait < 0 ? CROUCH_SPEED : WALK_SPEED;
       if (drive > 0.02) {
         // The feet turn towards the thumb, at a rate a person could manage: no instant spin, because a
         // body that snaps round has no weight in it. The thumb is a direction in the look's frame, so that
@@ -260,10 +297,12 @@ export function createFoot(deps = {}) {
       const wish = drive * speed;
       const mx = drive > 0.02 ? (sin * f + cos * s) / Math.hypot(f, s) * wish : 0;
       const mz = drive > 0.02 ? (cos * f - sin * s) / Math.hypot(f, s) * wish : 0;
-      // Walkers do not coast: the foot stops when the hand lets go, which is the difference between a
-      // person and a shopping trolley.
-      const blend = 1 - Math.exp(-14 * dt);
+      // Walkers do not coast: quicker to stop than to start (Ocean Drive's walker rule), and below uses
+      // `foot.vel` itself — it used to smooth `vel` for the reader and then move by raw `mx`/`mz`, so the
+      // body started and stopped on a dime whatever the smoothing said.
+      const blend = 1 - Math.exp(-(drive > 0.02 ? 16 : 22) * dt);
       foot.vel[0] = lerp(foot.vel[0], mx, blend); foot.vel[2] = lerp(foot.vel[2], mz, blend);
+      if (Math.hypot(foot.vel[0], foot.vel[2]) < 1e-3 && drive <= 0.02) foot.vel[0] = foot.vel[2] = 0;
 
       foot.landSeen = foot.state === 'land' || foot.state === 'fall';
       foot.turn = intent.turn || 0;
@@ -271,18 +310,36 @@ export function createFoot(deps = {}) {
       if (foot.look.yaw > Math.PI) foot.look.yaw -= TAU; else if (foot.look.yaw < -Math.PI) foot.look.yaw += TAU;
       foot.look.pitch = clamp(foot.look.pitch + (intent.pitch || 0) * dt, -0.85, 0.55);
 
-      // Move one axis at a time, refusing what a ray says is not free. The classic and the right answer
-      // for a walker: a body pushed diagonally into a wall loses the axis that hits it and keeps the one
-      // that does not, which is what sliding along a pavement is, and two casts cost less than eight.
-      let moved = 0;
-      for (const axis of [0, 2]) {
-        const want = (axis ? mz : mx) * dt;
-        if (Math.abs(want) < 1e-6) continue;
-        const way = foot.clear(axis, want);
-        if (way.room !== 0) { foot.pos[axis] += way.room; moved += Math.abs(way.room); }
-        if (way.step) foot.pos[1] += STEP_UP;
+      // Move one axis at a time, refusing what a ray says is not free: a body pushed diagonally into a
+      // wall loses the axis that hits it and keeps the one that does not. In slices of at most MOVE_SLICE,
+      // because `clear` refuses to promise more than REACH (0.42 m) on one cast: loop.js allows 0.1 s
+      // frames, and 0.1 s of a 6.5 m/s sprint is 0.65 m — one cast per frame silently capped a 10 fps
+      // runner at 4.2 m/s whatever RUN_SPEED said.
+      const x0 = foot.pos[0], z0 = foot.pos[2];
+      let remX = foot.vel[0] * dt, remZ = foot.vel[2] * dt;
+      const slices = Math.max(1, Math.ceil(Math.hypot(remX, remZ) / MOVE_SLICE));
+      for (let i = 0; i < slices; i++) {
+        const left = slices - i;
+        for (let axis = 0; axis <= 2; axis += 2) {
+          const want = (axis ? remZ : remX) / left;
+          if (Math.abs(want) < 1e-6) continue;
+          const way = foot.clear(axis, want);
+          if (way.room !== 0) foot.pos[axis] += way.room;
+          if (way.step) foot.pos[1] += STEP_UP;
+          if (Math.abs(way.room) < Math.abs(want) - 1e-6) {
+            // Refused in whole or in part: the rest of this frame along this axis meets the same face,
+            // and traffic reading `vel` should see the speed the street actually allowed, not the wish.
+            foot.vel[axis] = dt > 0 ? way.room / (dt / slices) : 0;
+            if (axis) remZ = 0; else remX = 0;
+          } else if (axis) remZ -= way.room; else remX -= way.room;
+        }
       }
-      foot.moving = moved / Math.max(dt, 1e-4);
+      // Straight-line ground covered, never |dx| + |dz|: the Manhattan sum made a diagonal run report
+      // 1.41x its real speed to the legs, the gun's spread and the crowd.
+      const moved = Math.hypot(foot.pos[0] - x0, foot.pos[2] - z0);
+      // A zero-dt frame (paused, or a scene fade) holds the pose and pace it had rather than declaring
+      // the man idle for one frame and popping back into his stride on resume.
+      if (dt > 0) foot.moving = moved / dt;
 
       // The ground: whatever the world says is under the chest, and where the street's own floor is if the
       // cast found nothing (a pavement the tiles have not reached yet must not drop the player into the sea).
@@ -293,7 +350,7 @@ export function createFoot(deps = {}) {
         // sees the water coming and the tiles that have not streamed yet do not swallow him.
         const from = foot.pos[1] + CHEST;
         cast[0] = foot.pos[0]; cast[1] = from; cast[2] = foot.pos[2];
-        const down = physics.raycast(cast, [0, -1, 0], CHEST + 1 + FALL_DEPTH, null);
+        const down = physics.raycast(cast, DOWN, CHEST + 1 + FALL_DEPTH, null);
         if (down.hit) ground = Math.max(underfloor, from - down.dist);
       }
       foot.ground = ground;
@@ -345,26 +402,58 @@ export function createFoot(deps = {}) {
         // coming out towards whichever end of the car the player happened to be standing past.
         foot.near = { distance: d, side: Math.cos(yaw) * dx - Math.sin(yaw) * dz > 0 ? 1 : -1, tag: c.tag || 'own' };
       }
-      // The gait describes the legs, the air describes the body: a man falling with the thumb forward is
-      // falling, not walking, and one who has just landed is landing for exactly one frame.
-      if (foot.state !== 'land' && foot.state !== 'fall' && foot.state !== 'swim') {
-        foot.state = foot.moving > 0.25 ? (foot.gait > 0 ? 'run' : foot.gait < 0 ? 'crouch' : 'walk') : 'idle';
-      }
+      // The legs answer the speed actually made good (a winded man at 3.4 m/s is jogging, not walking,
+      // and a sprinter held by a wall is not running), with a little hysteresis for an analogue stick
+      // held between gaits. The air still outranks the legs: falling is falling, for one frame landing.
+      if (dt > 0) {
+        if (foot.state !== 'land' && foot.state !== 'fall' && foot.state !== 'swim') {
+          foot.state = foot.moving <= 0.25 ? 'idle'
+            : foot.gait < 0 ? 'crouch'
+              : foot.moving > (foot.state === 'run' ? 1.95 : 2.3) ? 'run' : 'walk';
+        }
 
-      // The animation is fed metres travelled, so the feet land where the pavement says rather than where
-      // the clock says. A stationary player still gets a frame: the pose has to be written at least once.
+        // The lens opens with ground speed, so a wall refused in front of the toes also closes it again.
+        const fovWant = clamp((foot.moving - WALK_SPEED) / (RUN_SPEED - WALK_SPEED), 0, 1);
+        foot.fovV += (fovWant - foot.fovV) * (1 - Math.exp(-5 * dt));
+        // Head bob rides the same distance-driven stride as the legs (Ocean Drive's walker): lowest at each
+        // footfall, nothing in the air or the water, faded in and out rather than switched.
+        const stride = foot.state === 'run' ? (foot.gait > 0 ? RUN_STRIDE : JOG_STRIDE)
+          : foot.state === 'crouch' ? SNEAK_STRIDE : WALK_STRIDE;
+        if (foot.grounded && moved > 0) foot.phase = (foot.phase + (moved / stride) * TAU) % TAU;
+        const bobWant = foot.grounded ? clamp(foot.moving / WALK_SPEED, 0, 1) : 0;
+        foot.bobAmp += (bobWant - foot.bobAmp) * (1 - Math.exp(-6 * dt));
+        foot.bob = -HEAD_BOB * (1 + 0.35 * foot.fovV) * foot.bobAmp * (1 - Math.abs(Math.sin(foot.phase)));
+
+        // Locomotion is chosen from the legs unless a caller's full-body pose (reaching for a car door,
+        // sitting into the seat) owns the body. That pose holds while the hand is off the legs and lets
+        // go the moment the hand asks to walk — cleared here, not through play(null), so an upper-body
+        // reload or aim layer survives. (Boarding zeroes forward/strafe in game.js while the door owns him.)
+        const along = foot.vel[0] * Math.sin(foot.yaw) + foot.vel[2] * Math.cos(foot.yaw);
+        const role = foot.state === 'swim' ? (foot.moving > 0.25 ? 'swim' : 'tread')
+          : foot.state === 'run' ? 'run'
+            : foot.state === 'crouch' ? 'sneak'
+              : foot.state === 'walk' ? (along < -0.25 ? 'back' : 'walk') : 'idle';
+        const roleStride = role === 'run' ? (foot.gait > 0 ? RUN_STRIDE : JOG_STRIDE)
+          : role === 'sneak' ? SNEAK_STRIDE : null;
+        if (foot.role && !LOCO_ROLES.has(foot.role.name) && drive > 0.05) foot.role = null;
+        if (!foot.role || LOCO_ROLES.has(foot.role.name)) {
+          const cur = foot.role;
+          if (!cur || cur.name !== role || (cur.options.stride ?? null) !== roleStride) {
+            // Standing used to pass null here, which dropped the rig into its bind pose until he moved.
+            foot.play(role, roleStride === null ? NO_STRIDE : { stride: roleStride });
+          }
+        }
+      }
       if (foot.person) {
         foot.person.place(foot.pos[0], foot.pos[1], foot.pos[2], foot.yaw);
         // A runner leans into his stride and a walker barely does; the clip cannot know the speed, so
         // the body's owner says it here, eased so the spine never snaps between gaits.
         if (foot.person.player) {
-          const want = foot.state === 'run' ? 0.12 : foot.state === 'walk' ? 0.035 : 0;
+          const want = foot.state === 'run' ? lerp(0.08, 0.17, foot.fovV)
+            : foot.state === 'walk' ? 0.035 : foot.state === 'crouch' ? 0.06 : 0;
           foot.leanV = (foot.leanV || 0) + (want - (foot.leanV || 0)) * (1 - Math.exp(-6 * dt));
           foot.person.player.lean = foot.leanV;
         }
-        const role = foot.state === 'swim' ? (foot.moving > 0.25 ? 'swim' : 'tread')
-          : foot.state === 'run' ? 'run' : foot.state === 'walk' ? 'walk' : null;
-        if ((role || foot.role) && role !== (foot.role && foot.role.name)) foot.play(role);
         foot.person.frame(dt, moved);
       }
       return foot;
@@ -387,31 +476,53 @@ export function createFoot(deps = {}) {
       target[0] = Math.sin(foot.look.yaw) * c; target[1] = Math.sin(foot.look.pitch); target[2] = Math.cos(foot.look.yaw) * c;
       return target;
     },
+    /** Vertical field of view in radians for the on-foot lens ('free' camera mode). */
+    fov(firstPerson = false) {
+      return lerp(firstPerson ? FOV_FP_REST : FOV_TP_REST, firstPerson ? FOV_FP_RUN : FOV_TP_RUN, foot.fovV);
+    },
+    /** Metres of stride bob this frame. Added to both eye and aim point so the shot never wanders. */
+    bobOffset() {
+      return foot.bob;
+    },
     /**
-     * The third-person camera: behind the shoulder, pulled in until the world stops being inside it. A
-     * camera that clips through a wall on a pavement is worse than no walking at all, so the same ray that
-     * stops the feet is asked here too.
+     * The third-person camera: over the right shoulder (so the runner's own back is not dead centre over
+     * the pavement he is crossing), pulled in until the world stops being inside it. A camera that clips
+     * through a wall on a pavement is worse than no walking at all, so the same ray that stops the feet
+     * is asked here too.
      */
     camera(target = [0, 0, 0]) {
       const scale = height / 1.78;
       let back = CAM_BACK;
       const up = CAM_UP * scale + foot.pos[1] - land;
+      const sy = Math.sin(foot.look.yaw), cy = Math.cos(foot.look.yaw);
+      const eyeY = foot.pos[1] + EYE * scale;
+      // Forward is (sin, cos) and left is (cos, -sin), so the right shoulder is (-cos, sin). A wall right
+      // beside that shoulder takes the offset back first, before the arm behind has to shorten for it.
+      let side = CAM_SIDE;
+      cast[0] = foot.pos[0]; cast[1] = eyeY; cast[2] = foot.pos[2];
       if (physics && typeof physics.raycast === 'function') {
-        const c = Math.cos(foot.look.pitch);
+        dir[0] = -cy; dir[1] = 0; dir[2] = sy;
+        const sh = physics.raycast(cast, dir, CAM_SIDE + 0.25, null);
+        if (sh.hit && sh.dist < CAM_SIDE + 0.25) side = Math.max(0, sh.dist - 0.25);
+      }
+      const px = foot.pos[0] - cy * side, pz = foot.pos[2] + sy * side;
+      const c = Math.cos(foot.look.pitch);
+      if (physics && typeof physics.raycast === 'function') {
         // The way back along the *view*, which for a head is (−sin yaw·cos p, −sin p, −cos yaw·cos p):
         // looking up (positive pitch) puts the camera under the chin, so the cast that looks for a wall
         // has to go up-to-down, not down-to-up, or a shoulder camera clips straight through a facade.
-        const bx = -Math.sin(foot.look.yaw) * c, by = -Math.sin(foot.look.pitch), bz = -Math.cos(foot.look.yaw) * c;
+        dir[0] = -sy * c; dir[1] = -Math.sin(foot.look.pitch); dir[2] = -cy * c;
         // The eye's own height, because that is where the eye is: a cast from the hip walks the camera
         // straight through a wall over its head. Low furniture is the price, and a shoulder camera that
         // ducked under every kerb would be worse than one that clips a bench.
-        cast[0] = foot.pos[0]; cast[1] = foot.pos[1] + EYE * scale; cast[2] = foot.pos[2];
-        const hit = physics.raycast(cast, [bx, by, bz], back + 0.35, null);
-        if (hit.hit && hit.dist < back) back = Math.max(0.55, hit.dist - 0.35);
+        cast[0] = px; cast[1] = eyeY; cast[2] = pz;
+        const hit = physics.raycast(cast, dir, back + 0.35, null);
+        // At arm's length from a wall a 0.55 m floor used to push the lens *past* a face 0.3 m away.
+        if (hit.hit && hit.dist < back) back = hit.dist > 0.8 ? Math.max(0.55, hit.dist - 0.35) : Math.max(0.2, hit.dist - 0.2);
       }
-      target[0] = foot.pos[0] - Math.sin(foot.look.yaw) * back;
-      target[1] = foot.pos[1] + EYE * scale + up * 0.12 + back * Math.sin(-foot.look.pitch);
-      target[2] = foot.pos[2] - Math.cos(foot.look.yaw) * back;
+      target[0] = px - sy * c * back;
+      target[1] = eyeY + up * 0.12 + back * Math.sin(-foot.look.pitch) + foot.bob * 0.35;
+      target[2] = pz - cy * c * back;
       return target;
     },
     snapshot() {

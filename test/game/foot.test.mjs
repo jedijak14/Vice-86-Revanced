@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createFoot, walkIntent, WALK_SPEED, RUN_SPEED, BOARD_DISTANCE } from '../../web/src/game/foot.js';
+import {
+  createFoot, walkIntent, WALK_SPEED, RUN_SPEED, JOG_SPEED,
+  RUN_STRIDE, JOG_STRIDE, SNEAK_STRIDE, BOARD_DISTANCE,
+} from '../../web/src/game/foot.js';
+import { MAX_FRAME_DT } from '../../web/src/game/loop.js';
 
 /**
  * A world of three things, all of them measured the way the game's own physics is measured: a ray that
@@ -202,31 +206,38 @@ test('a man with no floor under him falls, and the landing is reported', () => {
   assert.ok(landings.some(([, hard]) => hard === true), 'a fall was reported as a step');
 });
 
-test('running costs stamina, and an empty tank walks', () => {
+test('running costs stamina, and an empty tank jogs rather than dropping to a walk', () => {
   const foot = createFoot({ physics: fakeWorld(), land: 0 });
-  foot.place(0, 0, -3, 0);                         // a short straight: a kerb ahead, and room behind
+  foot.place(0, 0, -12, 0);                        // room ahead to reach full sprint before the kerb at z = 2
   const sprint = { forward: 1, run: 1 };
-  const run = { forward: -1 };                     // and a way back, so a sprint never reaches the kerb
+  const back = { forward: -1, run: 1 };            // and a way back, so a held run never parks on the wall
   walk(foot, 0.2, sprint);
   assert.ok(foot.stamina < 1, 'a sprint cost nothing');
   walk(foot, 1, sprint);
   const pace = Math.hypot(foot.vel[0], foot.vel[2]);
-  assert.ok(pace > RUN_SPEED * 0.9, `a sprint settled at ${pace} m/s, no faster than a walk`);
+  assert.ok(pace > RUN_SPEED * 0.95, `a sprint settled at ${pace} m/s, short of RUN_SPEED ${RUN_SPEED}`);
+  assert.ok(foot.moving > RUN_SPEED * 0.95, `and the street really passed at ${foot.moving} m/s`);
   // The emptying is watched rather than timed, because the exact frame the tank hits zero depends on the
-  // twelve frames spent getting here: a sprint held long enough must pass through a locked run and a
-  // walking pace, and it must do it on its own, without the hand letting go of the key.
-  let locked = false, walked = false;
-  for (let i = 0; i < 60 * 20; i++) {
-    foot.step(1 / 60, { forward: -1, run: 1 });
+  // frames spent getting here: a sprint held long enough must pass through a locked sprint, and while it
+  // is locked the legs still jog (JOG_SPEED) instead of stuttering down to a walk every couple of seconds.
+  let locked = false, jogged = false, windedFrames = 0;
+  for (let i = 0; i < 60 * 24; i++) {
+    foot.step(1 / 60, i % 240 < 120 ? back : sprint);
     if (foot.out) locked = true;
-    if (locked && foot.gait === 0 && foot.stamina < 0.1) walked = true;
+    windedFrames = foot.gait === 0 && foot.out ? windedFrames + 1 : 0;
+    if (locked && windedFrames > 24 && foot.stamina < 0.1) {
+      jogged = true;
+      assert.ok(foot.moving > JOG_SPEED * 0.9 && foot.moving < JOG_SPEED * 1.1,
+        `winded with the run key held should jog near ${JOG_SPEED} m/s, moved at ${foot.moving}`);
+    }
   }
   assert.ok(locked, 'a long sprint never emptied the tank');
-  assert.ok(walked, 'an empty tank went straight back to running, which is the stutter the lock exists for');
-  march(foot, 1 / 60, 60 * 3, run);
+  assert.ok(jogged, 'an empty tank went straight back to sprinting, which is the stutter the lock exists for');
+  march(foot, 1 / 60, 60 * 3, { forward: -1 });
   assert.equal(foot.out, false, 'the run stayed locked out after three seconds of rest');
-  march(foot, 1 / 60, 60 * 11, run);
+  march(foot, 1 / 60, 60 * 8, { forward: -1 });
   assert.ok(foot.stamina > 0.9, `the wind never came back (${foot.stamina})`);
+  foot.place(0, 0, -12, 0);
   march(foot, 1 / 60, 60, sprint);
   assert.equal(foot.gait, 1, 'a rested man could not start running');
 });
@@ -302,6 +313,114 @@ test('the camera hangs behind him and the eye is where a man’s is', () => {
   assert.ok(ducked[2] > close.pos[2], 'the camera went through the man into the wall behind him');
   const pulled = ducked[2] - close.pos[2];
   assert.ok(pulled < 1.2, `the camera hung ${pulled} m out, inside the wall it was looking at`);
+});
+
+test('a 10 fps frame covers the same sprint as a 60 fps frame, not the 0.42 m one cast can promise', () => {
+  // `clear` caps one cast at REACH (0.42 m). loop.js hands a struggling machine up to MAX_FRAME_DT (0.1 s),
+  // in which a 6.5 m/s runner wants 0.65 m: before substepping, 10 fps silently ran at 4.2 m/s.
+  const runAt = (dt) => {
+    const foot = createFoot({ physics: fakeWorld(), land: 0 });
+    foot.place(0, 0, -40, 0);
+    march(foot, dt, Math.round(2 / dt), { forward: 1, run: 1 });
+    return { metres: foot.pos[2] + 40, moving: foot.moving };
+  };
+  const smooth = runAt(1 / 60), slow = runAt(MAX_FRAME_DT);
+  assert.ok(smooth.metres > RUN_SPEED * 1.9, `60 fps covered ${smooth.metres.toFixed(2)} m in 2 s`);
+  assert.ok(slow.metres > RUN_SPEED * 1.85, `10 fps covered only ${slow.metres.toFixed(2)} m in 2 s: REACH taxed the sprint`);
+  assert.ok(Math.abs(slow.metres - smooth.metres) < RUN_SPEED * 0.04,
+    `10 fps (${slow.metres.toFixed(2)} m) and 60 fps (${smooth.metres.toFixed(2)} m) disagree about the same two seconds`);
+  assert.ok(slow.moving > RUN_SPEED * 0.99, `settled 10 fps ground speed was ${slow.moving.toFixed(2)} m/s`);
+});
+
+test('a diagonal sprint moves at RUN_SPEED, not √2 times it', () => {
+  const foot = createFoot({ physics: fakeWorld(), land: 0 });
+  foot.place(0, 0, -30, 0);
+  walk(foot, 0.5, { forward: 1, strafe: 1, run: 1 });          // settled before measuring
+  const x0 = foot.pos[0], z0 = foot.pos[2];
+  walk(foot, 1, { forward: 1, strafe: 1, run: 1 });
+  const covered = Math.hypot(foot.pos[0] - x0, foot.pos[2] - z0);
+  assert.ok(Math.abs(covered - RUN_SPEED) < RUN_SPEED * 0.02,
+    `one settled second diagonally covered ${covered.toFixed(2)} m, not ${RUN_SPEED}`);
+  assert.ok(Math.abs(foot.moving - RUN_SPEED) < RUN_SPEED * 0.02,
+    `and reported ${foot.moving.toFixed(2)} m/s to the legs and gun (|dx|+|dz| would say ${(RUN_SPEED * Math.SQRT2).toFixed(2)})`);
+});
+
+test('idle, crouch, back, jog and sprint each have a clip, and a door pose holds until the hand walks', () => {
+  const person = fakePerson();
+  const foot = createFoot({ physics: fakeWorld(), crowd: fakeCrowd(person), land: 0 });
+  foot.attach(null, {});
+  const last = () => person.roles[person.roles.length - 1];
+
+  foot.place(0, 0, -20, 0);
+  walk(foot, 0.2, {});
+  assert.equal(last().name, 'idle', 'standing still dropped the clip instead of idling (the old bind-pose bug)');
+
+  walk(foot, 0.4, { forward: 1, crouch: 1 });
+  assert.equal(foot.state, 'crouch');
+  assert.equal(last().name, 'sneak', 'crouching slid around in no clip at all');
+  assert.equal(last().options.stride, SNEAK_STRIDE);
+
+  foot.place(0, 0, -20, 0);
+  walk(foot, 0.6, { forward: 1, run: 1 });
+  assert.equal(last().name, 'run');
+  assert.equal(last().options.stride, RUN_STRIDE, 'a 6.5 m/s sprint kept the 2.35 m crowd stride, spinning the legs at 2.2x');
+
+  foot.stamina = 0;
+  walk(foot, 0.6, { forward: 1, run: 1 });
+  assert.equal(foot.out, true);
+  assert.equal(last().name, 'run', 'a 3.4 m/s winded jog played a walk clip');
+  assert.equal(last().options.stride, JOG_STRIDE, 'a jog kept the sprint stride, skating the feet');
+
+  // Backing up before the feet have come about is Walking_Backwards, not a forward walk reversed by eye.
+  foot.place(0, 0, -20, 0);
+  march(foot, 1 / 60, 5, { forward: -1 });               // yaw ~48°, still facing the way he stepped back from
+  assert.equal(last().name, 'back', 'stepping backwards while still facing south played the forward walk');
+  walk(foot, 0.6, { forward: -1 });
+  assert.equal(last().name, 'walk', 'once turned round to face his step he walks forwards');
+
+  // A caller's full-body pose (boarding's reach) survives standing frames, then yields straight to walk
+  // without passing through play(null), which would wipe an upper-body reload or aim layer.
+  foot.play('interact');
+  const mark = person.roles.length;
+  walk(foot, 0.3, {});
+  assert.equal(person.roles.length, mark, 'standing frames stomped the caller\'s interact pose');
+  walk(foot, 0.3, { forward: 1 });
+  assert.equal(last().name, 'walk', 'asking to move did not hand the body back to the legs');
+  assert.ok(person.roles.slice(mark).every((r) => r.name !== null), 'clearing a pose passed null through role(), wiping layers');
+});
+
+test('the lens opens with ground made good and closes at a wall, and the head bobs without moving the eye', () => {
+  const foot = createFoot({ physics: fakeWorld(), land: 0 });
+  foot.place(0, 0, -30, 0);
+  const restTp = foot.fov(false), restFp = foot.fov(true);
+  assert.equal(foot.bobOffset(), 0);
+  let lo = 0, hi = 0, eyeY = null;
+  for (let i = 0; i < 90; i++) {
+    foot.step(1 / 60, { forward: 1, run: 1 });
+    const b = foot.bobOffset();
+    lo = Math.min(lo, b); hi = Math.max(hi, b);
+    const y = foot.eye()[1];
+    if (eyeY === null) eyeY = y;
+    assert.equal(y, eyeY, 'the head bob moved the physical eye that aims bullets');
+  }
+  assert.ok(foot.fov(false) > restTp + 0.12, `third-person lens barely opened: ${restTp} -> ${foot.fov(false)}`);
+  assert.ok(foot.fov(true) > restFp + 0.12, `first-person lens barely opened: ${restFp} -> ${foot.fov(true)}`);
+  assert.ok(hi - lo > 0.015 && lo >= -0.035 && hi <= 1e-6, `bob ranged ${lo.toFixed(4)}..${hi.toFixed(4)} m`);
+
+  foot.place(0, 0, 3.7, 0);                            // nose against the wall at z = 4
+  walk(foot, 1.2, { forward: 1, run: 1 });
+  assert.ok(foot.moving < 0.05, `running into a wall still reports ${foot.moving} m/s`);
+  assert.ok(Math.abs(foot.fov(false) - restTp) < 0.01, 'pushing against a wall kept the sprint lens wide open');
+});
+
+test('the third-person camera sits over the right shoulder and stays on the near side of a close wall', () => {
+  const foot = createFoot({ physics: fakeWorld(), land: 0 });
+  foot.place(0, 0, 0, 0);                              // facing +Z: +X is his left, so his right shoulder is -X
+  const cam = foot.camera();
+  assert.ok(cam[0] < -0.25, `camera was at x=${cam[0].toFixed(2)}, not over the right shoulder`);
+  foot.place(0, 0, 3.7, Math.PI);                      // 0.3 m in front of the wall at z = 4, looking away
+  const close = foot.camera();
+  assert.ok(close[2] > 3.7 && close[2] < 4.0, `pulled in to z=${close[2].toFixed(3)}, inside the wall at z = 4`);
 });
 
 test('no physics at all still walks, because the world may not be up yet', () => {

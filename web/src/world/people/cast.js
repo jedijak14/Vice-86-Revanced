@@ -337,12 +337,14 @@ export function newPerson(renderer, cast, character, { height = 1.78, wardrobe =
       m[12] = x; m[13] = y; m[14] = z; m[15] = 1;
       return this;
     },
-    role(name, { once = false, upper = false } = {}) {
+    role(name, { once = false, upper = false, stride = null } = {}) {
       const spec = ROLES[name] || (name && name !== 'none' ? { clip: name, stride: 0 } : null);
       if (!spec) { player.play(null); player.clearLayer(); return this; }
       const clip = player.has(spec.clip) ? spec.clip : (player.has('Idle_A') ? 'Idle_A' : null);
       if (upper) player.layer(clip, player.upperBody(), { once, restart: once });
-      else player.play(clip, { stride: spec.stride, restart: once });
+      // A caller who moves faster than the role's crowd pace (the player's sprint, game/foot.js) passes
+      // the cycle length its own speed needs; everybody else gets the shared stride in ROLES.
+      else player.play(clip, { stride: stride ?? spec.stride, restart: once });
       return this;
     },
     visible(on) { this.dynamic.visible = !!on; return this; },

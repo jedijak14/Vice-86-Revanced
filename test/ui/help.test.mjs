@@ -15,7 +15,7 @@ import { KEYBOARD_HELP, GAMEPAD_HELP, COCKPIT_HELP, SADDLE_HELP } from '../../we
 const ARROWS = { ArrowUp: '\u2191', ArrowDown: '\u2193', ArrowLeft: '\u2190', ArrowRight: '\u2192' };
 const capOf = (code) => ARROWS[code]
   || (code.startsWith('Key') ? code.slice(3) : null)
-  || ({ Escape: 'Esc', Space: 'Space', ShiftLeft: 'Shift', KeyP: 'P' })[code]
+  || ({ Escape: 'Esc', Space: 'Space', ShiftLeft: 'Shift', ShiftRight: 'Shift', KeyP: 'P' })[code]
   || null;
 
 /** Which actions the keyboard help is allowed to fold together: A and D are one row called `steer`. */
@@ -30,6 +30,11 @@ function documented(list, column = 'keys') {
   }
   return { byAction, keys };
 }
+
+test('either Shift runs (and fires the nitrous), so arrow-key players are not left walking', () => {
+  assert.equal(KEY_BINDINGS.ShiftLeft, 'boost');
+  assert.equal(KEY_BINDINGS.ShiftRight, 'boost');
+});
 
 test('every key the keyboard help prints is a key that does something', () => {
   const printed = new Set();

@@ -12,7 +12,8 @@ import assert from 'node:assert/strict';
 
 import { Gltf } from '../../web/src/core/gltf.js';
 import { Rig, Player, createPose, sampleClip, resetPose } from '../../web/src/core/animate.js';
-import { loadCast, retargetClips, skinInto, ROLES, CHARACTERS, CHARACTER_PACK, ANIMATION_PACK, WARDROBE } from '../../web/src/world/people/cast.js';
+import { loadCast, retargetClips, skinInto, newPerson, ROLES, CHARACTERS, CHARACTER_PACK, ANIMATION_PACK, WARDROBE } from '../../web/src/world/people/cast.js';
+import { RUN_STRIDE } from '../../web/src/game/foot.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..', '..');
@@ -146,6 +147,52 @@ test('a rest pose skins to itself, and a walk does not', async () => {
   assert.ok(diff(a0, aAgain) < 1e-6, 'the same playhead produced two different poses');
   assert.ok(diff(aHalf, a0) > 1e-2, `half a stride changed the rig by ${diff(aHalf, a0).toFixed(4)} m: the clip is not driven by distance`);
   assert.ok(diff(aFull, a0) < 1e-2, `a full stride left the cycle ${diff(aFull, a0).toFixed(4)} m out of itself: stride and clip length disagree`);
+});
+
+test('a walk-to-run crossfade keeps both clips on the same foot instead of knotting the legs', async () => {
+  const cast = await loadCast({ fetchFile, only: ['Rogue'] });
+  const character = cast.characters[0];
+  const clips = retargetClips(cast, character);
+  const out = new Float32Array(character.vertexCount * 3), outN = new Float32Array(character.vertexCount * 3);
+  const snap = (p) => { p.solve(1); skinInto(character, {}, 1, out, outN); return Float64Array.from(out); };
+  const maxDiff = (a, b) => { let d = 0; for (let i = 0; i < a.length; i++) d = Math.max(d, Math.abs(a[i] - b[i])); return d; };
+
+  // Walking_A lasts 1.0417 s and Running_A 0.7917 s. Sampled at the same second during the 0.22 s fade,
+  // they were at unrelated points of the stride. Sampled at the same *cycle fraction* they stay in step.
+  const jumpAtSwitch = (unsync) => {
+    let worst = 0;
+    for (const m0 of [0.1, 0.25, 0.4, 0.55, 0.7, 0.85, 1.0, 1.15]) {
+      const p = new Player(character.rig, createPose(character.gltf), clips);
+      p.play('Walking_A', { stride: 1.34, restart: true });
+      p.update(0.2, m0);
+      const before = snap(p);
+      p.play('Running_A', { stride: RUN_STRIDE });
+      if (unsync) p._syncFade = false;
+      p.update(1 / 60, 4 / 60);
+      worst = Math.max(worst, maxDiff(before, snap(p)));
+    }
+    return worst;
+  };
+  const synced = jumpAtSwitch(false), unsynced = jumpAtSwitch(true);
+  assert.ok(synced < 0.13, `switching walk to run jumped a vertex ${synced.toFixed(3)} m in one frame`);
+  assert.ok(unsynced > synced * 2, `the check should be able to tell out-of-phase blending apart (${unsynced.toFixed(3)} vs ${synced.toFixed(3)})`);
+});
+
+test('a body can be given its own run stride without changing the crowd’s', async () => {
+  const cast = await loadCast({ fetchFile, only: ['Rogue'] });
+  const renderer = {
+    createMesh: () => ({}),
+    addDynamic: () => ({ matrix: new Float32Array(16), visible: true, remove() {} }),
+    refreshMesh() {}, destroyMesh() {},
+  };
+  const person = newPerson(renderer, cast, cast.characters[0]);
+  const crowdStride = ROLES.run.stride;
+  person.role('run', { stride: RUN_STRIDE });
+  assert.equal(person.player.stride, RUN_STRIDE, 'the explicit stride was ignored');
+  assert.equal(ROLES.run.stride, crowdStride, 'the shared role table was mutated for everybody');
+  person.role('run');
+  assert.equal(person.player.stride, crowdStride, 'a caller without an override did not get the role stride back');
+  person.remove();
 });
 
 test('the figure is scaled to a metre that means something, and one cycle covers its stride', async () => {

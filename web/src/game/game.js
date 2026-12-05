@@ -35,7 +35,7 @@ import { createPlayer } from './player.js';
 import { createCamera } from './camera.js';
 import { createTraffic } from './traffic.js';
 import { createCrowd, PEOPLE_BY_TIER } from './crowd.js';
-import { createFoot, walkIntent, BOARD_DISTANCE, BOARD_SPEED_LIMIT } from './foot.js';
+import { createFoot, walkIntent, BOARD_DISTANCE, BOARD_SPEED_LIMIT, RUN_SPEED } from './foot.js';
 import { createVitals } from './vitals.js';
 import { createBoarding, awayFromCar, seatFor, SEAMS } from './boarding.js';
 import { createBoats } from './boats.js';
@@ -378,7 +378,7 @@ export function createGame(deps) {
   /** Where the last dry pavement was: the sea is a wall you can walk into and be sent back from. */
   const drySpot = [0, LAND_Y, 0];
   const footIntent = { forward: 0, strafe: 0, run: 0, crouch: 0, turn: 0, pitch: 0 };
-  const footEye = [0, 0, 0], footAim = [0, 0, 0], footCam = [0, 0, 0];
+  const footEye = [0, 0, 0], footAim = [0, 0, 0], footCam = [0, 0, 0], footFpEye = [0, 0, 0], footFpTarget = [0, 0, 0];
   const footLook = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0 };
   /** The walker as the camera's subject: 'free' wants a pose and a speed, and this is cheaper than a lie. */
   const footSubject = {
@@ -798,7 +798,7 @@ export function createGame(deps) {
     foot.eye(footEye);
     footLook.x = footEye[0]; footLook.y = footEye[1]; footLook.z = footEye[2];
     footLook.yaw = foot.look.yaw; footLook.pitch = foot.look.pitch;
-    const fired = gun.fire(footLook, dt, Math.min(1, foot.moving / 4.4));
+    const fired = gun.fire(footLook, dt, Math.min(1, foot.moving / RUN_SPEED));
     if (fired && foot.person) foot.person.role(gun.weapon.hands === 2 ? 'shoot2' : 'shoot', { once: true, upper: true });
     return !!fired;
   }
@@ -2292,9 +2292,16 @@ export function createGame(deps) {
         foot.eye(footEye);
         if (footFirst) {
           foot.aim(footAim);
-          camera.place(footEye, [footEye[0] + footAim[0] * 10, footEye[1] + footAim[1] * 10, footEye[2] + footAim[2] * 10], 1.15);
+          // The stride's bob lifts and drops the eye and its far aim point by the same amount: the head
+          // rides the step (foot.js), while the view direction — and so the shot — does not move at all.
+          const bob = foot.bobOffset();
+          footFpEye[0] = footEye[0]; footFpEye[1] = footEye[1] + bob; footFpEye[2] = footEye[2];
+          footFpTarget[0] = footFpEye[0] + footAim[0] * 10;
+          footFpTarget[1] = footFpEye[1] + footAim[1] * 10;
+          footFpTarget[2] = footFpEye[2] + footAim[2] * 10;
+          camera.place(footFpEye, footFpTarget, foot.fov(true));
         } else {
-          camera.place(foot.camera(footCam), footEye, 1.05);
+          camera.place(foot.camera(footCam), footEye, foot.fov(false));
         }
       } else {
         player.update(simDt, env.sunElevation, weather.rain, cameraDistance, weather.fog);

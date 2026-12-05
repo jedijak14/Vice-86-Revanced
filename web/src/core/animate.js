@@ -344,6 +344,7 @@ export class Player {
     this.overTime = 0;
     this.blend = 0;                    // 0..1 cross-fade between the previous clip and the new one
     this.previous = null;
+    this._syncFade = false;            // previous and main are both strides: fade them at the same cycle phase
     this._fadeSeconds = 0.22;
     /** Radians of forward lean at the hips, set by whoever owns the body: a runner leans, a walker barely. */
     this.lean = 0;
@@ -358,12 +359,18 @@ export class Player {
    */
   play(name, { stride = null, restart = false } = {}) {
     const clip = name ? this.byName.get(name) || null : null;
+    const wasStride = this.stride > 0;
     if (stride !== null) this.stride = stride;
     if (this.main && clip && this.main.name === clip.name && !restart) return this;
     this.previous = this.main;
     this.blend = this.main && clip ? 0 : 1;
+    // Walking_A is 1.0417 s and Running_A 0.7917 s: sampled at the same second during a crossfade they
+    // are at different points of the step, and blending two out-of-phase strides knots the legs for
+    // 0.22 s on every walk <-> run change. Two distance-driven clips share a *cycle fraction* instead.
+    this._syncFade = !!(this.main && clip && this.main.duration > 0 && clip.duration > 0 && wasStride && this.stride > 0);
+    if (this._syncFade) this.time = ((this.time % this.main.duration) / this.main.duration) * clip.duration;
     this.main = clip;
-    if (restart || !clip) this.time = 0;
+    if (restart || !clip) { this.time = 0; this._syncFade = false; }
     return this;
   }
 
@@ -428,7 +435,10 @@ export class Player {
       }
     }
     if (this.previous && this.blend < 1) {
-      sampleClip(this.previous, this.time, pose, { weight: 1 - this.blend });
+      const prevTime = this._syncFade && this.main
+        ? (((this.time % this.main.duration) + this.main.duration) % this.main.duration / this.main.duration) * this.previous.duration
+        : this.time;
+      sampleClip(this.previous, prevTime, pose, { weight: 1 - this.blend });
       if (this.main) sampleClip(this.main, this.time, pose, { weight: this.blend });
     } else if (this.main) {
       sampleClip(this.main, this.time, pose, { weight: 1 });

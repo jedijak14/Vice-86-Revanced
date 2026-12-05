@@ -29,7 +29,7 @@ export const KEY_BINDINGS = Object.freeze({
   KeyA: 'left', ArrowLeft: 'left',
   KeyD: 'right', ArrowRight: 'right',
   Space: 'handbrake',
-  ShiftLeft: 'boost',
+  ShiftLeft: 'boost', ShiftRight: 'boost',
   KeyQ: 'lookBack',
   KeyG: 'horn',
   KeyC: 'camera',
