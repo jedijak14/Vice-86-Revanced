@@ -14,6 +14,7 @@
 // bodies can lend the player one and take it back, which costs no upload either way.
 
 import { clamp, lerp, angleDelta, TAU } from '../core/math.js';
+import { distanceToBody } from './boarding.js';
 
 /** m/s. A man walks at 1.4 and sprints near 7; 4.4 was a jog, and against a 1.65 walk it barely read as
  *  running at all. The walk is brisk, the run is a sprint (~23 km/h), and an empty tank jogs rather than
@@ -31,7 +32,8 @@ const GROUND_SNAP = 0.35;
 /** Metres above the floor: the hip a wall is measured at, the chest that steps over it, the eye. */
 const HIP = 0.92, CHEST = 1.32, EYE = 1.68;
 /** Metres: how close to a car the player has to be to get in, and how far the door puts him out. */
-export const BOARD_DISTANCE = 2.4, BOARD_SPEED_LIMIT = 1.5;
+/** Arm's reach to a stopped car's body (1.35 m off the flank is ~2.3 m from a saloon's centre), m/s. */
+export const BOARD_DISTANCE = 1.35, BOARD_SPEED_LIMIT = 1.5;
 /** Stamina: the drain and refill rates, as a fraction of the tank per second (~18 s of sprint, ~7 s to
  *  refill). Emptying it costs the sprint until a fifth of the wind is back — about 1.4 s, not a vigil. */
 const RUN_DRAIN = 1 / 18, RUN_FILL = 1 / 7, RUN_RECOVER = 0.2;
@@ -241,6 +243,17 @@ export function createFoot(deps = {}) {
     },
 
     /**
+     * Takes any upper-body layer off (the pistol hold, a reload) without touching the full-body clip.
+     * Idle no longer calls role(null) every frame — which is what keeps a reload playing — so a car
+     * door that needs both arms for `interact`, `sitdown` and `standup` has to take the aim layer off
+     * explicitly, or a man with a drawn gun climbs into his seat still aiming over his own shoulder.
+     */
+    clearUpper() {
+      if (foot.person && foot.person.player) foot.person.player.clearLayer();
+      return foot;
+    },
+
+    /**
      * One step. `intent` is the player's own wish, in the walker's frame; `car` is the player's car, for the
      * one thing a pedestrian must never be — inside it and walking about at the same time. `offer` is a car
      * that is not his, held out by the street (game/traffic.js's `nearestTo`) for the same measurement: a
@@ -393,14 +406,21 @@ export function createFoot(deps = {}) {
         if (!c || !Number.isFinite(c.x) || !Number.isFinite(c.z)) continue;
         const dx = foot.pos[0] - c.x, dz = foot.pos[2] - c.z;
         const d = Math.hypot(dx, dz);
-        if (d >= nearReach || Math.abs(c.speed || 0) >= BOARD_SPEED_LIMIT) continue;
+        if (Math.abs(c.speed || 0) >= BOARD_SPEED_LIMIT) continue;
         const yaw = c.yaw || 0;
-        nearReach = d;
+        // A bus driver sits more than four metres ahead of the box's origin: measured from the origin
+        // alone, its door could never be reached from outside. When the caller knows the half-size, reach
+        // is measured from the body's oriented side; `distance` still reports the origin distance.
+        const bodyD = c.halfWidth > 0 && c.halfLength > 0
+          ? distanceToBody(foot.pos[0], foot.pos[2], c.x, c.z, yaw, c)
+          : d;
+        if (bodyD >= nearReach) continue;
+        nearReach = bodyD;
         // Which side of the car he is standing on, +1 being its left: the dot of the offset with the
         // body's lateral axis, (cos yaw, -sin yaw). Along the nose would say whether he is in front of
         // the car or behind it, which is not a side, and a door is on a side — the ejected driver was
         // coming out towards whichever end of the car the player happened to be standing past.
-        foot.near = { distance: d, side: Math.cos(yaw) * dx - Math.sin(yaw) * dz > 0 ? 1 : -1, tag: c.tag || 'own' };
+        foot.near = { distance: d, doorDistance: bodyD, side: Math.cos(yaw) * dx - Math.sin(yaw) * dz > 0 ? 1 : -1, tag: c.tag || 'own' };
       }
       // The legs answer the speed actually made good (a winded man at 3.4 m/s is jogging, not walking,
       // and a sprinter held by a wall is not running), with a little hysteresis for an analogue stick

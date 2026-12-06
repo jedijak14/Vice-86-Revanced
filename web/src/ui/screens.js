@@ -195,7 +195,8 @@ export function buildScreens(ctx) {
       staticRow(bindingTable(doc, 'Menus, keyboard', MENU_HELP, 'keys')),
       staticRow(bindingTable(doc, 'Menus, controller', MENU_HELP, 'pad')),
       staticRow(el(doc, 'p', 'row-note', 'On a controller the radio dial has no button left: it is M on the keyboard, and the stations are the ones the game picks for you until somebody presses it.')),
-      staticRow(el(doc, 'p', 'row-note', 'On a touch screen: slide a thumb along the strip at the lower left to steer; the pedals are at the lower right, with the handbrake above the brake and nitrous beside them.')),
+      staticRow(el(doc, 'p', 'row-note', 'On a touch screen, driving: slide a thumb along the strip at the lower left to steer; the pedals are at the lower right, with the handbrake above the brake and nitrous beside them, and Exit, Horn and Radio above the pedals. Drag the open picture to look round.')),
+      staticRow(el(doc, 'p', 'row-note', 'On a touch screen, on foot: touch anywhere on the lower left for a walking stick under your thumb, and drag the open picture to look. Under the right thumb: Fire (or Draw when holstered), Run, Crouch, Draw / Stow and Reload. Enter, Take, Shop and Bail light up above them when there is a door within reach.')),
     ],
   };
 

@@ -19,6 +19,7 @@ import { buildFootOfficer } from '../vehicles/traffic/officers.js';
 import { comfortSpeed } from './lanes.js';
 import { createVehicleKit, VehicleView } from './vehicleView.js';
 import { writeVehicleLamps, GLOW_ROUND, HEADLAMP_SUN_ELEVATION, HEADLAMP_RAIN } from './lamps.js';
+import { distanceToBody } from './boarding.js';
 
 /** Moving vehicles and share of the parked vehicles kept, by the traffic setting 0..3. */
 export const MOVING_BY_DENSITY = Object.freeze([0, 12, 24, 40]);
@@ -610,7 +611,7 @@ export function createTraffic(deps) {
   /** Fastest car (m/s) a man may climb into, and how far he may reach it from. foot.js owns the rule
    *  (`BOARD_SPEED_LIMIT`, `BOARD_DISTANCE`) and game.js passes its own numbers in; these are only the
    *  defaults of a search called with nothing. */
-  const TAKE_SPEED = 1.5, TAKE_REACH = 2.4;
+  const TAKE_SPEED = 1.5, TAKE_REACH = 1.35;   // metres off the body (foot.js BOARD_DISTANCE)
 
   /** The speed of a vehicle along the road, from the driver while it has one and from physics after. */
   function speedOf(v) {
@@ -636,7 +637,8 @@ export function createTraffic(deps) {
   /** The one pooled record `nearestTo` answers with, so that asking every step allocates nothing. */
   const nearTake = {
     active: false, id: 0, type: 0, kind: 'sedan', name: 'sedan', tag: 'traffic',
-    x: 0, y: 0, z: 0, yaw: 0, speed: 0, distance: 0, hadDriver: false,
+    x: 0, y: 0, z: 0, yaw: 0, speed: 0, distance: 0, doorDistance: 0, hadDriver: false,
+    halfWidth: 0, halfLength: 0, centreZ: 0, eye: null,
   };
 
   /**
@@ -644,33 +646,44 @@ export function createTraffic(deps) {
    * foot, which is why the answer is a record rewritten in place rather than a new object.
    * @param {number} x
    * @param {number} z
-   * @param {number} [reach]       metres from the man to the car's origin
+   * @param {number} [reach]       metres from the man to the car's body (not its origin: a bus's door
+   *                               is more than four metres ahead of its box centre)
    * @param {number} [speedLimit]  fastest car taken, m/s
    * @returns {object} `nearTake`, with `active` false when nothing is in reach
    */
   function nearestTo(x, z, reach = TAKE_REACH, speedLimit = TAKE_SPEED) {
     nearTake.active = false;
     let best = reach;
-    let found = null;
+    let found = null, foundOriginDist = 0;
     // `loose` is a subset of `parked` (a parked car physics has pushed), so two lists cover the road.
     for (let pass = 0; pass < takeLists.length; pass++) {
       const list = takeLists[pass];
       for (let i = 0; i < list.length; i++) {
         const v = list[i];
         if (!takeable(v, speedLimit)) continue;
-        const dx = v.box.pos[0] - x, dz = v.box.pos[2] - z;
-        const d = Math.hypot(dx, dz);
+        const shape = v.shape || shapes[v.type];
+        const d = shape
+          ? distanceToBody(x, z, v.box.pos[0], v.box.pos[2], v.box.yaw || 0, shape)
+          : Math.hypot(v.box.pos[0] - x, v.box.pos[2] - z);
         if (d >= best) continue;
         best = d; found = v;
+        foundOriginDist = Math.hypot(v.box.pos[0] - x, v.box.pos[2] - z);
       }
     }
     if (!found) return nearTake;
+    const shape = found.shape || shapes[found.type];
+    const model = models[found.type];
     nearTake.active = true;
     nearTake.id = found.id; nearTake.type = found.type;
-    nearTake.kind = typeKind[found.type]; nearTake.name = models[found.type].name;
+    nearTake.kind = typeKind[found.type]; nearTake.name = model.name;
     nearTake.x = found.box.pos[0]; nearTake.y = found.box.pos[1]; nearTake.z = found.box.pos[2];
     nearTake.yaw = found.box.yaw; nearTake.speed = speedOf(found);
-    nearTake.distance = best;
+    nearTake.distance = foundOriginDist;
+    nearTake.doorDistance = best;
+    nearTake.halfWidth = shape ? shape.halfWidth : 0;
+    nearTake.halfLength = shape ? shape.halfLength : 0;
+    nearTake.centreZ = shape ? shape.centreZ : 0;
+    nearTake.eye = (model.anchors && model.anchors.driverEye) || null;
     // A car with a driver in it is a car somebody is being thrown out of, and the street should see it.
     nearTake.hadDriver = found.driver !== null;
     return nearTake;

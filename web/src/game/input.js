@@ -139,7 +139,7 @@ export function createInput(opts = {}) {
   /** The merged result, refreshed by update(). */
   const state = { throttle: 0, brake: 0, steer: 0, handbrake: 0, boost: 0, lookBack: 0, horn: 0 };
   const keys = { throttle: false, brake: false, left: false, right: false, handbrake: false, boost: false, lookBack: false, horn: false };
-  const touch = { throttle: 0, brake: 0, steer: 0, handbrake: 0, boost: 0 };
+  const touch = { throttle: 0, brake: 0, steer: 0, handbrake: 0, boost: 0, lookBack: 0, horn: 0 };
   /** Injected held actions (automation and the autopilot). null = nothing injected. */
   let injected = null;
   const pressed = new Set();
@@ -299,8 +299,8 @@ export function createInput(opts = {}) {
       let steer = keySteer + pad.steer + touch.steer;
       let handbrake = Math.max(keys.handbrake ? 1 : 0, pad.handbrake, touch.handbrake);
       let boost = Math.max(keys.boost ? 1 : 0, pad.boost, touch.boost);
-      let lookBack = Math.max(keys.lookBack ? 1 : 0, pad.lookBack);
-      let horn = Math.max(keys.horn ? 1 : 0, pad.horn);
+      let lookBack = Math.max(keys.lookBack ? 1 : 0, pad.lookBack, touch.lookBack);
+      let horn = Math.max(keys.horn ? 1 : 0, pad.horn, touch.horn);
       if (injected) {
         // A person at the controls always wins over a script on the same axis.
         if (injected.throttle !== undefined && throttle === 0) throttle = injected.throttle;

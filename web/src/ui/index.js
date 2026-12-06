@@ -219,6 +219,10 @@ export function createUI({ root, settings, actions = {}, window: win = root.owne
     [win, 'keydown', onKeyDown, true],
     [win, 'pointerdown', onPointerDown, true],
     [win, 'pagehide', saver.flush, false],
+    // An incoming call, the notification shade or turning the phone can lift every finger without a
+    // pointerup reaching the button that was held: drop the pedals and the stick rather than drive on.
+    [win, 'blur', () => touch.reset(), false],
+    [win, 'orientationchange', () => touch.reset(), false],
     [doc, 'visibilitychange', onVisibility, false],
   ];
   for (const [target, type, handler, capture] of listeners) {
@@ -231,6 +235,12 @@ export function createUI({ root, settings, actions = {}, window: win = root.owne
     /** Tell the touch overlay what the street is offering (game/races.js). Ignored on a keyboard. */
     touchOffer(offer) {
       if (typeof touch.setRaceOffer === 'function') touch.setRaceOffer(offer);
+    },
+
+    /** Tell the touch overlay whether he is driving, flying, boating, riding or on foot, and what doors
+     *  are within reach (game/game.js, once per driving frame). */
+    touchContext(ctx) {
+      if (typeof touch.setContext === 'function') touch.setContext(ctx);
     },
 
     get screen() { return screen; },

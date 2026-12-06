@@ -9,7 +9,7 @@ import { lerp, smoothstep } from '../core/math.js';
 const DISTRICT_INTERVAL = 0.4; // s between district lookups
 // Ground distance across the painted square, at rest and at speed. The UI's canvas overhangs the
 // visible disc by about a sixth, so the disc itself shows roughly 250 m and 440 m.
-const MAP_METRES = 300, MAP_METRES_FAST = 520;
+const MAP_METRES = 300, MAP_METRES_FAST = 520, MAP_METRES_WALK = 170;
 const MAP_ZOOM_HALF_LIFE = 0.8; // s
 
 /**
@@ -65,17 +65,24 @@ export function createHudFeed({ ui, world }) {
      */
     update(dt, player, hours, handbrake, nitrous, status) {
       const vehicle = player.vehicle;
-      values.speed = Math.abs(vehicle.speed);
-      values.rpm = vehicle.rpm;
+      const walker = status && status.foot && status.foot.onFoot ? status.foot : null;
+      // On foot the car is parked somewhere behind him: the map and the district banner follow the man
+      // at walking zoom, not the empty driver's seat.
+      values.speed = walker ? (walker.speed || 0) : Math.abs(vehicle.speed);
+      values.rpm = walker ? 0 : vehicle.rpm;
       values.redline = vehicle.redline;
-      values.gear = vehicle.gear;
+      values.gear = walker ? 0 : vehicle.gear;
       values.headlamps = player.headlampsOn;
       values.handbrake = handbrake > 0.5;
       values.clock = hours;
-      values.heading = player.yaw;
-      values.position[0] = player.pos[0]; values.position[1] = player.pos[1]; values.position[2] = player.pos[2];
+      values.heading = walker ? walker.yaw : player.yaw;
+      const px = walker && walker.pos ? walker.pos[0] : player.pos[0];
+      const pz = walker && walker.pos ? walker.pos[2] : player.pos[2];
+      values.position[0] = px;
+      values.position[1] = walker && walker.pos ? walker.pos[1] : player.pos[1];
+      values.position[2] = pz;
       values.nitrous = nitrous.level;
-      values.boosting = nitrous.boosting;
+      values.boosting = !walker && nitrous.boosting;
       // The status object is passed out field by field, not whole: the HUD's view model looks for
       // `input.police`, `input.wanted` and the rest beside it, and handing it the bag they came in
       // leaves every one of those lines empty — a wanted level the driver cannot see is a feature
@@ -98,10 +105,10 @@ export function createHudFeed({ ui, world }) {
       districtTimer -= dt;
       if (districtTimer <= 0) {
         districtTimer = DISTRICT_INTERVAL;
-        values.district = (typeof world.districtAt === 'function' && world.districtAt(player.pos[0], player.pos[2])) || '';
+        values.district = (typeof world.districtAt === 'function' && world.districtAt(px, pz)) || '';
       }
-      // See further ahead on the map when travelling fast.
-      const wanted = lerp(MAP_METRES, MAP_METRES_FAST, smoothstep(15, 60, values.speed));
+      // See further ahead on the map when travelling fast; at walking pace a block and a half is plenty.
+      const wanted = walker ? MAP_METRES_WALK : lerp(MAP_METRES, MAP_METRES_FAST, smoothstep(15, 60, values.speed));
       metres = wanted + (metres - wanted) * Math.pow(0.5, dt / MAP_ZOOM_HALF_LIFE);
       ui.hud.update(values);
     },

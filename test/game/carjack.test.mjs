@@ -115,7 +115,9 @@ test('a car within reach is held out, and one further off is not', () => {
   assert.equal(near.speed, 0);
 
   // The same car, asked from further away than a man can reach, and asked from down the street.
-  assert.equal(traffic.nearestTo(0, 40, 1.0, BOARD_SPEED_LIMIT).active, false, 'a door is not 1 m from here');
+  // Reach is measured from the body's side: a saloon's half-width is 0.96 m, so at 1.6 m from the
+  // origin its flank is 0.64 m away — inside 1 m, outside 0.5 m.
+  assert.equal(traffic.nearestTo(0, 40, 0.5, BOARD_SPEED_LIMIT).active, false, 'a door is not 0.5 m from here');
   assert.equal(traffic.nearestTo(0, 0, BOARD_DISTANCE, BOARD_SPEED_LIMIT).active, false, '40 m up the road is not in reach');
   // And nothing at all is offered when the street is empty of it.
   assert.equal(traffic.nearestTo(0, 300, BOARD_DISTANCE, BOARD_SPEED_LIMIT).active, false);
@@ -272,22 +274,23 @@ function nearOf(own, offered) {
 
 test('the nearer of two cars in reach is the one his hand goes to', () => {
   // His own car further off than the one the street is holding out: he is taking that one.
-  const taken = nearOf(aCar(0, 2.0), aCar(0, 1.0, { tag: 'traffic' }));
-  assert.equal(taken.tag, 'traffic', 'a car 1 m away lost to his own 2 m away');
-  assert.ok(Math.abs(taken.distance - 1.0) < 1e-9);
+  // (Point cars without collider half-sizes measure from their origin; BOARD_DISTANCE is 1.35 m.)
+  const taken = nearOf(aCar(0, 1.2), aCar(0, 0.6, { tag: 'traffic' }));
+  assert.equal(taken.tag, 'traffic', 'a car 0.6 m away lost to his own 1.2 m away');
+  assert.ok(Math.abs(taken.distance - 0.6) < 1e-9);
 
   // And the other way round: his own car is nearer, so F is the door he left open.
-  const own = nearOf(aCar(0, 1.0), aCar(0, 2.0, { tag: 'traffic' }));
-  assert.equal(own.tag, 'own', 'his own car 1 m away lost to one 2 m away');
+  const own = nearOf(aCar(0, 0.6), aCar(0, 1.2, { tag: 'traffic' }));
+  assert.equal(own.tag, 'own', 'his own car 0.6 m away lost to one 1.2 m away');
 
   // A car with no tag is his own, which is what the single-car call has always meant.
-  assert.equal(nearOf(aCar(0, 1.5), null).tag, 'own');
+  assert.equal(nearOf(aCar(0, 1.2), null).tag, 'own');
 });
 
 test('a car moving past him is not offered, and his own still is', () => {
-  const near = nearOf(aCar(0, 2.0), aCar(0, 1.0, { tag: 'traffic', speed: BOARD_SPEED_LIMIT + 1 }));
+  const near = nearOf(aCar(0, 1.2), aCar(0, 0.6, { tag: 'traffic', speed: BOARD_SPEED_LIMIT + 1 }));
   assert.equal(near.tag, 'own', 'a car rolling past at 2.5 m/s was offered to a man on foot');
-  assert.ok(Math.abs(near.distance - 2.0) < 1e-9);
+  assert.ok(Math.abs(near.distance - 1.2) < 1e-9);
 
   // Nothing in reach at all is nothing, and the walker says so rather than guessing.
   assert.equal(nearOf(aCar(0, BOARD_DISTANCE + 0.1), aCar(0, BOARD_DISTANCE + 2, { tag: 'traffic' })), null);

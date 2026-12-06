@@ -115,6 +115,12 @@ export function createCamera({ obstruction = null } = {}) {
   let clock = 0;
   let hasPrevious = false;
   let pendingCut = true;
+  /** A mode change that swings instead of cutting (car doors): where the last frame was, and for how long. */
+  let blendLeft = 0, blendTotal = 0;
+  const blendFromPose = { pos: [0, 0, 0], target: [0, 0, 0], up: [0, 1, 0], fovY: FOV_REST };
+  /** A pose handed to setMode('free', pose) waits for update() so blendFrom() can still read the old eye. */
+  const freePose = { pos: [0, 0, 0], target: [0, 0, 0], fovY: 0, hasPos: false, hasTarget: false };
+  let placedThisFrame = false;
 
   const pivot = [0, 0, 0];
   const back = [0, 0, 0];
@@ -152,21 +158,23 @@ export function createCamera({ obstruction = null } = {}) {
       camera.mode = mode;
       pendingCut = true;
       if (mode === 'free' && pose) {
-        if (pose.position) { camera.position[0] = pose.position[0]; camera.position[1] = pose.position[1]; camera.position[2] = pose.position[2]; }
-        if (pose.target) { camera.target[0] = pose.target[0]; camera.target[1] = pose.target[1]; camera.target[2] = pose.target[2]; }
-        if (pose.fov > 0) fov.x = pose.fov * DEG;
+        if (pose.position) { for (let i = 0; i < 3; i++) freePose.pos[i] = pose.position[i]; freePose.hasPos = true; }
+        if (pose.target) { for (let i = 0; i < 3; i++) freePose.target[i] = pose.target[i]; freePose.hasTarget = true; }
+        if (pose.fov > 0) freePose.fovY = pose.fov * DEG;
       }
       return true;
     },
 
     /**
      * Where a camera that does not follow the car stands ('garage' and 'free'): eye, aim point
-     * and vertical field of view in radians. No cut: call `snap` for one.
+     * and vertical field of view in radians, for the next `update`. No cut: call `snap` for one.
      */
     place(position, target, fovY) {
       camera.position[0] = position[0]; camera.position[1] = position[1]; camera.position[2] = position[2];
       camera.target[0] = target[0]; camera.target[1] = target[1]; camera.target[2] = target[2];
       fov.x = fovY;
+      placedThisFrame = true;
+      freePose.hasPos = false; freePose.hasTarget = false; freePose.fovY = 0;
     },
 
     /** The camera key: chase, bonnet, chase, ... Returns the new mode. */
@@ -184,6 +192,29 @@ export function createCamera({ obstruction = null } = {}) {
     /** The next frame starts from the ideal pose instead of easing to it (after a teleport). */
     snap() {
       pendingCut = true;
+      blendLeft = 0;
+    },
+
+    /** True while a mode change is still swinging from the old pose to the new one. */
+    get blending() { return blendLeft > 0; },
+
+    /**
+     * Turns the mode change just made (or about to be made before the next `update`) into a smooth swing
+     * from the pose on screen now rather than a cut. Getting into and out of a car uses this: the eye
+     * leaves the kerb for the chase arm (or the chase arm for the shoulder) instead of jumping between
+     * them. Call after `setMode`, before `update`; `snap()` cancels it.
+     * @param {number} [seconds]  length of the swing
+     */
+    blendFrom(seconds = 0.55) {
+      if (!(seconds > 0)) return;
+      for (let i = 0; i < 3; i++) {
+        blendFromPose.pos[i] = camera.position[i];
+        blendFromPose.target[i] = camera.target[i];
+        blendFromPose.up[i] = up[i];
+      }
+      blendFromPose.fovY = camera.fovY;
+      blendLeft = blendTotal = seconds;
+      pendingCut = false;
     },
 
     /**
@@ -215,10 +246,38 @@ export function createCamera({ obstruction = null } = {}) {
       quatRotate(forward, subject.quat, FORWARD);
       quatRotate(carUp, subject.quat, UP);
 
+      const wasPlaced = placedThisFrame;
+      placedThisFrame = false;
       if (camera.mode === 'chase') updateChase(dt, subject, speed, fast, boost, cut);
       else if (camera.mode === 'bonnet') updateBonnet(dt, subject, fast, boost, cut);
       else if (camera.mode === 'orbit') updateOrbit(dt, subject, cut);
-      else { up[0] = 0; up[1] = 1; up[2] = 0; camera.fovY = fov.x; }
+      else {
+        if (!wasPlaced) {
+          if (freePose.hasPos) { for (let i = 0; i < 3; i++) camera.position[i] = freePose.pos[i]; freePose.hasPos = false; }
+          if (freePose.hasTarget) { for (let i = 0; i < 3; i++) camera.target[i] = freePose.target[i]; freePose.hasTarget = false; }
+          if (freePose.fovY > 0) { fov.x = freePose.fovY; fov.v = 0; freePose.fovY = 0; }
+        }
+        up[0] = 0; up[1] = 1; up[2] = 0; camera.fovY = fov.x;
+      }
+
+      // A door's swing: ease the base pose from where the last frame stood to what the new mode asked
+      // for. Before shake, so a bump on the way is felt at full strength rather than faded in.
+      if (blendLeft > 0 && !cut) {
+        // Evaluated at the END of this frame's step, like the springs above: the frame whose step finishes
+        // the swing lands exactly on the new pose rather than stopping a frame's worth short and popping.
+        blendLeft = dt > 0 ? Math.max(0, blendLeft - dt) : blendLeft;
+        const u = clamp(1 - blendLeft / blendTotal, 0, 1), e = u * u * (3 - 2 * u);
+        for (let i = 0; i < 3; i++) {
+          camera.position[i] = lerp(blendFromPose.pos[i], camera.position[i], e);
+          camera.target[i] = lerp(blendFromPose.target[i], camera.target[i], e);
+          up[i] = lerp(blendFromPose.up[i], up[i], e);
+        }
+        const ul = Math.hypot(up[0], up[1], up[2]) || 1;
+        up[0] /= ul; up[1] /= ul; up[2] /= ul;
+        camera.fovY = lerp(blendFromPose.fovY, camera.fovY, e);
+      } else if (cut) {
+        blendLeft = 0;
+      }
 
       // Shake turns the view, and shifts it a little, around the pose computed above.
       const rough = subject.roughness || 0;

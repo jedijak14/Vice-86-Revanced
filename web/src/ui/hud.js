@@ -194,6 +194,7 @@ export function createHud({ doc, parent, settings, win = doc.defaultView, now = 
     boosting: classWriter(gauge.root, 'is-boosting'),
     nitrousEmpty: classWriter(gauge.root, 'is-nitrous-empty'),
     steady: classWriter(root, 'is-steady'),
+    onFoot: classWriter(root, 'is-foot'),
     vOn: classWriter(vitals.root, 'is-on'),
     vHealth: styleWriter(vitals.health.fill, 'width'),
     vAir: styleWriter(vitals.air.fill, 'width'),
@@ -324,7 +325,7 @@ export function createHud({ doc, parent, settings, win = doc.defaultView, now = 
         write.row[i](lines[i]);
         write.rowOn[i](Boolean(lines[i]));
       }
-      write.vOn(Boolean(input.foot));
+      write.vOn(Boolean(input.foot && input.foot.onFoot));
       write.vHealth(`${Math.round(model.health * 100)}%`);
       write.vAir(`${Math.round(model.oxygen * 100)}%`);
       write.vAirOn(model.airOn);
@@ -334,6 +335,8 @@ export function createHud({ doc, parent, settings, win = doc.defaultView, now = 
       write.boosting(model.boosting);
       write.nitrousEmpty(model.nitrous === 0);
       write.steady(Boolean(settings.game.reduceFlashing));
+      // A man on the pavement has no tachometer: the dials step out of the way of the touch stick.
+      write.onFoot(Boolean(input.foot && input.foot.onFoot));
 
       // One custom property turns the rim marker and counter-turns its letter (see style.css).
       if (model.north !== shownNorth) {

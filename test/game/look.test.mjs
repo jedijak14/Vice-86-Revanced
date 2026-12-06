@@ -12,8 +12,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createInput } from '../../web/src/game/input.js';
-import { createFoot } from '../../web/src/game/foot.js';
+import { createFoot, walkIntent } from '../../web/src/game/foot.js';
 import { spreadDir } from '../../web/src/game/weapons.js';
+import { stickVector } from '../../web/src/ui/touch.js';
 
 const HEIGHT = 400;                 // CSS px of picture the drags are measured against
 const DRAG = 2.6;                   // rad for a drag the height of the picture (input.js LOOK_DRAG)
@@ -188,4 +189,30 @@ test('feet turn towards the head, so a drag steers rather than fights', () => {
   }
   assert.ok(turning.yaw > 0.3, 'the feet follow the eyes round towards the turn');
   assert.ok(turning.pos[0] > 0.2, `and the man ends up to the right of where he started (${turning.pos[0].toFixed(2)})`);
+});
+
+test('the on-foot touch stick walks the same way as WASD through input.js and foot.js', () => {
+  // Thumb at full throw (radius 50 px): up walks down +Z at yaw 0, left steps to +X (his left), Run is
+  // boost and Crouch is lookBack — the same actions W/A/Shift/Q produce, with no inversion on the way.
+  const walkFrom = (dx, dy, extra = {}) => {
+    const input = createInput();
+    input.driving = true;
+    input.setTouch({ ...stickVector(dx, dy, 50), ...extra });
+    input.update(1 / 60, 0);
+    const foot = createFoot({ physics: emptyWorld(), land: 0 });
+    foot.place(0, 0, 0, 0);
+    const intent = walkIntent(input.state);
+    for (let i = 0; i < 60; i++) foot.step(1 / 60, intent);
+    return { foot, intent };
+  };
+  const ahead = walkFrom(0, -50);
+  assert.ok(ahead.foot.pos[2] > 1 && Math.abs(ahead.foot.pos[0]) < 0.05, 'thumb up walks forward');
+  const back = walkFrom(0, 50);
+  assert.ok(back.foot.pos[2] < -0.5 && Math.abs(back.foot.pos[0]) < 0.05, 'thumb down walks back');
+  const left = walkFrom(-50, 0);
+  assert.ok(left.foot.pos[0] > 0.8 && Math.abs(left.foot.pos[2]) < 0.15, 'thumb left steps to his left (+X)');
+  const right = walkFrom(50, 0);
+  assert.ok(right.foot.pos[0] < -0.8 && Math.abs(right.foot.pos[2]) < 0.15, 'thumb right steps to his right (-X)');
+  assert.equal(walkFrom(0, -50, { boost: 1 }).intent.run, 1, 'Run button arrives as run');
+  assert.equal(walkFrom(0, -50, { lookBack: 1 }).intent.crouch, 1, 'Crouch button arrives as crouch');
 });

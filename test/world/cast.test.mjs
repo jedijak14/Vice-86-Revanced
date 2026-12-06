@@ -216,3 +216,40 @@ test('the figure is scaled to a metre that means something, and one cycle covers
   assert.ok(a.length > 40);
   assert.ok(WARDROBE.length >= 4, 'a crowd of one tint is a queue, not a crowd');
 });
+
+test('a car door owns both arms: clearing aim lets standup play once and hold its last frame', async () => {
+  const cast = await loadCast({ fetchFile, only: ['Rogue'] });
+  const renderer = {
+    createMesh: () => ({}),
+    addDynamic: () => ({ matrix: new Float32Array(16), visible: true, remove() {} }),
+    refreshMesh() {}, destroyMesh() {},
+  };
+  const person = newPerson(renderer, cast, cast.characters[0]);
+  const out = new Float32Array(person.character.vertexCount * 3), outN = new Float32Array(person.character.vertexCount * 3);
+  const skin = () => { skinInto(person.character, {}, 1, out, outN); return Array.from(out); };
+  const maxDiff = (a, b) => { let d = 0; for (let i = 0; i < a.length; i++) d = Math.max(d, Math.abs(a[i] - b[i])); return d; };
+  person.place(0, 0, 0, 0);
+  person.role('idle');
+  person.role('aim', { upper: true });
+  person.frame(0.3, 0);
+  const aimed = skin();
+
+  // Getting out of a car: the upper-body pistol hold is cleared and StandUp plays once, on the spot.
+  person.player.clearLayer();
+  person.role('standup', { once: true });
+  person.frame(0.3, 0);
+  const standingEarly = skin();
+  assert.ok(maxDiff(standingEarly, aimed) > 0.02,
+    `with the aim layer cleared, the stand-up pose moves the body off the pistol hold (${maxDiff(standingEarly, aimed).toFixed(3)} m)`);
+
+  // Past the 0.792 s clip length with metres = 0: clamped at the end, not wrapped back to frame 0.
+  for (let i = 0; i < 10; i++) person.frame(0.1, 0);
+  const atEnd = skin();
+  person.frame(0.2, 0);
+  const later = skin();
+  const drift = maxDiff(atEnd, later);
+  assert.ok(drift < 1e-5, `a finished once-clip holds its final pose (drift ${drift})`);
+  assert.ok(maxDiff(atEnd, standingEarly) > 0.02, 'and its final pose is not its first frame');
+  assert.ok(atEnd.every(Number.isFinite), 'no NaN in the skinned vertices');
+  person.remove();
+});

@@ -595,10 +595,10 @@ html, body {
 
 .touch__taps {
   position: absolute;
-  top: calc(4 * var(--u) + var(--safe-top));
+  top: calc(2.5 * var(--u) + var(--safe-top));
   left: 50%;
   display: flex;
-  gap: calc(14 * var(--u));   /* the clock sits between the two buttons */
+  gap: 0.5em;
   transform: translateX(-50%);
 }
 .touch__tap {
@@ -611,15 +611,97 @@ html, body {
   background: rgb(10 6 24 / 0.4);
   color: inherit;
   font: inherit;
-  display: grid;
+  display: none;
   place-items: center;
   touch-action: none;
 }
+.touch__taps > .touch__tap { display: grid; }
+.touch__taps > .touch__tap--race:not(.is-on),
+.touch__taps > .touch__tap--radio:not(.is-on) { display: none; }
 .touch__tap .icon { width: 1.7em; height: 1.7em; }
+.touch__tap .touch__pill-label { display: none; }
 /* A street race that can be taken from here: the flag lights up, and it is inert until it does. */
 .touch__tap--race:disabled { opacity: 0.34; }
 .touch__tap--race.is-ready { border-color: var(--hot-70, rgba(255, 92, 140, 0.7)); color: #ff6b9d; }
 .touch__tap:active { background: var(--ink-18); }
+
+/* Contextual doors above the right thumb: Enter / Take / Board on the outside, Shop / Bail / Pick up
+   beside it. Only present when the street is offering one, so nothing covers the road otherwise. */
+.touch__actions {
+  position: absolute;
+  right: calc(1.4em + var(--safe-right));
+  bottom: calc(18.6em + var(--safe-bottom));
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  gap: 0.6em;
+  pointer-events: none;
+}
+.touch__pill {
+  display: none;
+  width: auto;
+  height: 3.4em;
+  padding: 0 1.2em;
+  gap: 0.55em;
+  border-radius: 1.7em;
+  background: rgb(10 6 24 / 0.55);
+}
+.touch__pill.is-on { display: flex; align-items: center; justify-content: center; pointer-events: auto; }
+.touch__pill .icon { width: 1.5em; height: 1.5em; flex: none; }
+.touch__pill .touch__pill-label { font-size: 0.85em; letter-spacing: 0.12em; text-transform: uppercase; white-space: nowrap; }
+.touch__pill--enter.is-ready {
+  border-color: rgba(255, 92, 140, 0.8);
+  color: #ffd7e4;
+  background: rgba(120, 20, 55, 0.55);
+  box-shadow: 0 0 1.2em rgba(255, 92, 140, 0.25);
+}
+
+/* On foot: anywhere on the lower left spawns the stick under the thumb. Hidden entirely in a vehicle
+   so the whole picture still orbits the car on a drag. */
+.touch__movezone {
+  position: absolute;
+  left: 0;
+  top: calc(33 * var(--u) + var(--safe-top));
+  bottom: 0;
+  width: 46%;
+  display: none;
+  pointer-events: none;
+  touch-action: none;
+}
+.touch.is-foot .touch__movezone { display: block; pointer-events: auto; }
+.touch__stick {
+  position: fixed;
+  left: var(--stick-left, 18vw);
+  top: var(--stick-top, 72vh);
+  width: 11em;
+  height: 11em;
+  margin: -5.5em 0 0 -5.5em;
+  border-radius: 50%;
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+  pointer-events: none;
+}
+.touch__movezone.is-held .touch__stick { opacity: 1; }
+.touch__stick-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1px solid var(--ink-35);
+  background: radial-gradient(circle, rgb(10 6 24 / 0.12) 40%, rgb(10 6 24 / 0.38));
+  box-shadow: inset 0 0 0 0.6em rgb(255 255 255 / 0.03);
+}
+.touch__stick-knob {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 4.2em;
+  height: 4.2em;
+  margin: -2.1em 0 0 -2.1em;
+  border-radius: 50%;
+  background: var(--pink);
+  box-shadow: 0 0 0 0.35em var(--ink-12), 0 0.2em 0.8em rgb(0 0 0 / 0.35);
+  transform: translate(var(--stick-x, 0px), var(--stick-y, 0px));
+}
 
 .touch__steer {
   position: absolute;
@@ -627,7 +709,7 @@ html, body {
   bottom: calc(1.4em + var(--safe-bottom));
   width: min(42vw, 30em);
   height: 7.5em;
-  display: flex;
+  display: none;
   align-items: center;
   gap: 0.8em;
   padding: 0 1.4em;
@@ -636,6 +718,7 @@ html, body {
   background: rgb(10 6 24 / 0.35);
   touch-action: none;
 }
+.touch__steer.is-on { display: flex; }
 .touch__steer.is-held { border-color: var(--ink-55); }
 .touch__arrow { width: 1.6em; height: 1.6em; color: var(--ink-55); flex: none; }
 .touch__rail {
@@ -679,16 +762,25 @@ html, body {
   background: rgb(10 6 24 / 0.35);
   color: var(--ink-70);
   touch-action: none;
+  visibility: hidden;
+  user-select: none;
+  -webkit-user-select: none;
 }
-.touch__button .icon { width: 2.2em; height: 2.2em; }
+.touch__button.is-on { visibility: visible; }
+.touch__button .icon { width: 2.2em; height: 2.2em; pointer-events: none; }
+.touch__button .touch__label { pointer-events: none; }
 .touch__button.is-held { background: var(--ink-18); border-color: var(--ink-55); color: var(--ink); }
-.touch__button--boost { grid-area: 2 / 1; }
-.touch__button--handbrake { grid-area: 1 / 2; }
-.touch__button--brake { grid-area: 2 / 2; }
-.touch__button--throttle { grid-area: 1 / 3 / 3 / 4; }
+.touch__button.is-alert { border-color: var(--warn); color: var(--warn); }
 .touch__button--boost.is-held { color: var(--cyan); border-color: var(--cyan); }
-.touch__button--handbrake.is-held { color: var(--pink); border-color: var(--pink); }
-.touch__label { font-size: 0.75em; letter-spacing: 0.18em; text-transform: uppercase; }
+.touch__button--hand.is-held,
+.touch.is-foot .touch__button--main.is-held { color: var(--pink); border-color: var(--pink); }
+.touch.is-foot .touch__button--main.is-on { border-color: rgba(255, 92, 140, 0.45); color: var(--ink); }
+.touch__label { font-size: 0.75em; letter-spacing: 0.14em; text-transform: uppercase; text-align: center; }
+
+/* On foot there is no rev counter: the dials step out of the way of the right thumb and leave the
+   clock, the stars and the money where they were. */
+.hud .gauge { transition: opacity 220ms ease-out; }
+.hud.is-foot .gauge { opacity: 0; pointer-events: none; }
 
 /* On a touch device the thumbs own the bottom corners, so the two discs move to the top corners
    and the clock to the top centre, between the camera and pause buttons. */

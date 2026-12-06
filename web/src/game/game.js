@@ -37,7 +37,10 @@ import { createTraffic } from './traffic.js';
 import { createCrowd, PEOPLE_BY_TIER } from './crowd.js';
 import { createFoot, walkIntent, BOARD_DISTANCE, BOARD_SPEED_LIMIT, RUN_SPEED } from './foot.js';
 import { createVitals } from './vitals.js';
-import { createBoarding, awayFromCar, seatFor, SEAMS } from './boarding.js';
+import {
+  createBoarding, awayFromCar, seatFor, PHASES, doorPointFor, seatPoseFor, approachToDoor,
+  approachSeconds, sampleApproach, exitSpotFor,
+} from './boarding.js';
 import { createBoats } from './boats.js';
 import { createPlanes, planeInstruments, BOARD_REACH as PLANE_REACH } from './planes.js';
 import { createBikes, bikeInstruments, writeMatrix as writeBikeMatrix, RIDER_HIP } from './bikes.js';
@@ -252,7 +255,7 @@ export function createGame(deps) {
     // The purse is sized on the hour the street is standing at, so the small hours pay more (races.js).
     hour: () => clock.timeOfDay,
   });
-  let raceNear = null, raceSaid = '', raceTimer = 0;
+  let raceNear = null, raceSaid = '', raceTimer = 0, raceTouched = null;
   // A crash the player caused: physics knows the contact, and the ledger keeps the score. Reported
   // whatever the dispatch happens to be doing, because a parked car hit at 30 m/s is a charge whether
   // or not a unit was near enough to radio it in.
@@ -281,7 +284,10 @@ export function createGame(deps) {
   const vitals = createVitals({
     onHurt: () => camera.addTrauma(0.18),
     onDeath: (cause) => {
-      boarding.cancel();
+      const midExit = !!exitSeq && !onFoot;
+      cancelDoor();
+      if (midExit) standUp(true);
+      foot.play(null);                    // no frozen stand-up or door-reach pose after a revival
       if (foot.person) foot.person.visible(true);
       foot.place(drySpot[0], drySpot[1], drySpot[2], foot.yaw);
       vitals.revive(0.5);
@@ -298,6 +304,30 @@ export function createGame(deps) {
   let boardTag = 'own';
   let boardBoat = -1;
   let boardArc = null;
+  /** The walk round to the driver's door before `hide`, and the climb out of the seat on leaving. */
+  let boardPath = null, boardHandle = false, boardSide = 1;
+  let exitSeq = null;
+  const boardWalk = { x: 0, z: 0, yaw: 0, remaining: 0 };
+  const exitSpot = { x: 0, z: 0, side: 1, yaw: 0 };
+  const castFrom = [0, 0, 0], castDir = [0, 0, 0];
+  const ownGeo = { halfWidth: 0.9, halfLength: 2.25, centreZ: 0, eye: null };
+  /** Seconds to climb out of a car: seat to pavement, then the rest of the stand-up on foot. */
+  const EXIT_SECONDS = 0.85, EXIT_GROUND_AT = 0.42;
+
+  function fillOwnGeo() {
+    const k = player.kit;
+    ownGeo.halfWidth = k && k.halfExtents ? k.halfExtents[0] : 0.9;
+    ownGeo.halfLength = k && k.halfExtents ? k.halfExtents[2] : 2.25;
+    ownGeo.centreZ = k && k.colliderCentre ? k.colliderCentre[2] : 0;
+    ownGeo.eye = player.model && player.model.anchors ? player.model.anchors.driverEye || null : null;
+    return ownGeo;
+  }
+
+  function cancelDoor() {
+    boarding.cancel();
+    boardArc = null; boardPath = null; boardHandle = false;
+    exitSeq = null;
+  }
   // The marina's fleet: hulls tied up wherever the city put water and a door to it (game/boats.js).
   let boats = null;
   let boatDriven = -1;
@@ -400,33 +430,99 @@ export function createGame(deps) {
    * @param {boolean} [dry]  whether there is pavement under him rather than sea, and so a place worth
    *   remembering: the shore puts a swimmer back on the last dry ground he stood on.
    */
-  function standUp(dry = true) {
+  function standUp(dry = true, { snap = true, role = 'idle', arm = true } = {}) {
     onFoot = true;
     foot.attach(footCast, renderer);
     // Standing, not still sitting in the seat he just left: the rider's own 'sit' was put on the body
-    // directly, and the frame's gait only takes over once he moves.
-    if (foot.person) { foot.person.visible(true); foot.person.role('idle'); }
+    // directly, and the frame's gait only takes over once he moves. A car door keeps its 'standup' clip
+    // instead (`role: null`) until the man is all the way up.
+    if (foot.person) { foot.person.visible(true); if (role) foot.person.role(role); }
     foot.stamina = 1;
     input.looking = true;                 // the picture is his neck now, not the turntable's
     input.lookMode = 'neck';              // drag right looks right; the turntable's signs walk a man in circles
     camera.setMode('free');
-    camera.snap();
-    gun.equip('pistol');                  // there is a short .38 under the driver's seat, as there was in 1986
+    if (snap) camera.snap();
+    else camera.blendFrom(0.55);          // off the chase arm onto his shoulder, not a jump cut
+    if (arm) gun.equip('pistol');         // there is a short .38 under the driver's seat, as there was in 1986
     if (dry) { drySpot[0] = foot.pos[0]; drySpot[1] = foot.pos[1]; drySpot[2] = foot.pos[2]; }
   }
 
-  /** Out of the car, at the door side, on the ground beside it, looking along the street. */
+  /**
+   * Whether a man fits at (x, z) beside the car: dry ground near the car's own level, and no wall or
+   * parked car between the sill and a shoulder's width beyond the spot. The car being left is excluded
+   * from the cast, because the cast starts inside its own box.
+   */
+  function doorSpotClear(x, z) {
+    const gy = groundHeight(x, z);
+    if (Math.abs(gy - player.groundY) > 0.9) return false;
+    if (typeof world.field === 'function' && world.field(x, z).kind === 'water') return false;
+    if (!physics || typeof physics.raycast !== 'function') return true;
+    const p = player.pos;
+    const dx = x - p[0], dz = z - p[2], len = Math.hypot(dx, dz);
+    if (len < 1e-3) return false;
+    castFrom[0] = p[0]; castFrom[1] = Math.max(player.groundY, gy) + 0.9; castFrom[2] = p[2];
+    castDir[0] = dx / len; castDir[1] = 0; castDir[2] = dz / len;
+    const exclude = player.vehicle && player.vehicle.body ? player.vehicle : null;
+    const hit = physics.raycast(castFrom, castDir, len + 0.32, exclude);
+    return !hit.hit || hit.dist >= len + 0.30;
+  }
+
+  /**
+   * Out of the car: legs out of the seat first, onto clear pavement beside the driver's door — or the
+   * passenger's when something is parked against the driver's side — and only then on foot. The logical
+   * walker is placed at the landing spot at once (an owner reaching the door reads `foot.pos` on this
+   * call); the drawn body takes `EXIT_GROUND_AT` seconds to get there from the seat.
+   */
   function stepOut() {
+    if (exitSeq) return;
     const p = player.pos, yaw = player.vehicle ? player.vehicle.yaw : 0;
-    // 1.35 m of door, shoulder and mirror along the car's own left, (cos yaw, -sin yaw): the driver's
-    // side, because every car here is left-hand drive, and the side an officer walks to when he gets out
-    // at a stop. A man put down at the centre of the car is a man standing in the engine, and the world's
-    // first ray is the car's own body.
-    foot.place(p[0] + Math.cos(yaw) * 1.35, p[1] + 0.05, p[2] - Math.sin(yaw) * 1.35, yaw);
+    const geo = fillOwnGeo();
+    exitSpotFor(p[0], p[2], yaw, geo, doorSpotClear, exitSpot);
+    const gy = groundHeight(exitSpot.x, exitSpot.z) + 0.05;
+    const seat = seatPoseFor(p[0], player.groundY, p[2], yaw, geo, [0, 0, 0]);
+    foot.place(exitSpot.x, gy, exitSpot.z, yaw);
     foot.look.pitch = -0.05;
-    standUp(true);
-    if (audio) audio.door(false);         // the door he just came out of, swinging and shutting behind him
-    toast('On foot \u00b7 Space to fire, B to draw or stow, R to reload, F back in \u2014 or into any car you can reach');
+    foot.attach(footCast, renderer);
+    foot.clearUpper();
+    gun.stow();
+    if (foot.person) {
+      foot.person.visible(true);
+      foot.person.place(seat[0], seat[1], seat[2], yaw);
+    }
+    foot.play('standup', { once: true });
+    exitSeq = { t: 0, seat, gy, cyaw: yaw, grounded: false, shut: false };
+    input.looking = false;
+    if (audio) audio.door(true);          // the door opens as he swings his legs out
+  }
+
+  /** Advances the climb out of the car. Runs whether Phase A (still chase) or Phase B (on foot) owns him. */
+  function stepExit(dt) {
+    if (!exitSeq) return;
+    exitSeq.t += dt;
+    if (!exitSeq.grounded) {
+      if (exitSeq.t >= EXIT_GROUND_AT) {
+        exitSeq.grounded = true;
+        if (foot.person) foot.person.place(foot.pos[0], foot.pos[1], foot.pos[2], foot.yaw);
+        standUp(true, { snap: false, role: null, arm: false });
+        if (audio && !exitSeq.shut) { exitSeq.shut = true; audio.door(false); }
+      } else if (foot.person) {
+        const e = smoothstep(0, EXIT_GROUND_AT, exitSeq.t);
+        foot.person.place(
+          lerp(exitSeq.seat[0], foot.pos[0], e),
+          lerp(exitSeq.seat[1], foot.pos[1], e),
+          lerp(exitSeq.seat[2], foot.pos[2], e),
+          exitSeq.cyaw,
+        );
+        foot.person.frame(dt, 0);
+      }
+      return;
+    }
+    if (exitSeq.t >= EXIT_SECONDS) {
+      exitSeq = null;
+      gun.equip('pistol');
+      foot.play(null);
+      toast('On foot \u00b7 Space to fire, B to draw or stow, R to reload, F back in \u2014 or into any car you can reach');
+    }
   }
 
   /**
@@ -517,7 +613,8 @@ export function createGame(deps) {
     input.looking = false;
     input.lookMode = 'orbit';
     camera.setMode('chase');
-    camera.snap();
+    camera.blendFrom(0.55);
+    boardPath = null; boardArc = null; boardHandle = false;
     gun.stow();
     const seen = crime(taken.hadDriver ? 'car jacked' : 'car stolen', undefined, taken.x, taken.z);
     if (taken.hadDriver) crowd.frighten(taken.x, taken.z, 30, 1);
@@ -557,7 +654,8 @@ export function createGame(deps) {
     input.looking = false;
     input.lookMode = 'orbit';
     camera.setMode('chase');
-    camera.snap();
+    camera.blendFrom(0.55);
+    boardPath = null; boardArc = null; boardHandle = false;
     gun.stow();
     toast('In');
   }
@@ -572,11 +670,11 @@ export function createGame(deps) {
     gun.stow();
     input.looking = false;
     input.lookMode = 'orbit';
-    // The chase camera, as the aeroplane and the motorcycle both take it on the way in. Getting over the
-    // side now leaves the camera on 'free' and the neck on the picture, and a man who climbs back aboard
-    // without this would be driving her through a camera bolted to nothing.
-    camera.setMode('chase');
-    camera.snap();
+    // A hull, an airframe and a saddle are all framed by `camera.place` below, in 'free': no car's
+    // chase arm and no neck left bolted to the picture from the walk down to the mooring.
+    camera.setMode('free');
+    camera.blendFrom(0.55);
+    boardPath = null; boardArc = null; boardHandle = false;
     if (audio) audio.door(true);
     toast(`${entry.name} · untied`);
   }
@@ -588,7 +686,7 @@ export function createGame(deps) {
     const right = [Math.cos(b.yaw), 0, -Math.sin(b.yaw)];
     boatDriven = -1;
     foot.place(b.pos[0] + right[0] * 1.9, SEA_Y - 0.2, b.pos[2] + right[2] * 1.9, b.yaw);
-    standUp(false);                       // over the side is into the sea: no dry ground to remember
+    standUp(false, { snap: false });      // over the side is into the sea: no dry ground to remember
     toast('Over the side');
   }
 
@@ -660,8 +758,9 @@ export function createGame(deps) {
     gun.stow();
     input.looking = false;
     input.lookMode = 'orbit';
-    camera.setMode('chase');
-    camera.snap();
+    camera.setMode('free');
+    camera.blendFrom(0.55);
+    boardPath = null; boardArc = null; boardHandle = false;
     if (audio) audio.door(true);
     planeThrottle = 0; planeBank = 0; planePitch = 0;
     leverUp = leverDown = gearKey = false;
@@ -689,7 +788,7 @@ export function createGame(deps) {
     const x = p.pos[0] + lateral[0] * 3.4, z = p.pos[2] + lateral[2] * 3.4;
     planeDriven = -1;
     foot.place(x, groundHeight(x, z), z, p.yaw + Math.PI * 0.5);
-    standUp(true);                        // the apron is as dry as a pavement, and worth remembering
+    standUp(true, { snap: false });       // the apron is as dry as a pavement, and worth remembering
     toast(p.crashed ? 'Out of the wreck' : 'On the tarmac');
   }
 
@@ -703,8 +802,9 @@ export function createGame(deps) {
     gun.stow();
     input.looking = false;
     input.lookMode = 'orbit';
-    camera.setMode('chase');
-    camera.snap();
+    camera.setMode('free');
+    camera.blendFrom(0.55);
+    boardPath = null; boardArc = null; boardHandle = false;
     if (audio) audio.door(false);
     riderSeated = false;
     if (!entry.taken) {
@@ -724,7 +824,7 @@ export function createGame(deps) {
     const x = bk.pos[0] + lateral[0] * 1.1, z = bk.pos[2] + lateral[2] * 1.1;
     bikeDriven = -1;
     foot.place(x, groundHeight(x, z), z, bk.yaw);
-    standUp(true);                        // and off the kerb, which is dry ground like any other
+    standUp(true, { snap: false });       // and off the kerb, which is dry ground like any other
     toast('Off');
   }
 
@@ -911,6 +1011,13 @@ export function createGame(deps) {
 
   /** One object for the HUD, so that the street's news arrives in one place each frame. */
   const hudStatus = { police: null, wanted: null, race: null, mission: null, net: null };
+  /** Rewritten in place each frame: the HUD's view model reads it synchronously inside `hud.update`. */
+  const footHud = { onFoot: false, near: false, busy: false, boarding: false, taken: false, door: null };
+  /** What the touch overlay needs to lay its buttons out for what he is driving or standing beside. */
+  const touchCtx = {
+    mode: 'car', busy: false, armed: false, reload: false, swimming: false,
+    enter: 'Exit', use: '', fallen: false, canExit: true,
+  };
   /** Where the crowd should look for a car to react to: filled from the player every frame. */
   const crowdAt = { x: 0, y: LAND_Y, z: 0, yaw: 0, speed: 0, hour: 12 };
   /** The car, as the crowd and the races want it: [x, z] for the plan's sampler. */
@@ -1206,6 +1313,7 @@ export function createGame(deps) {
 
   /** Puts the car at rest at (x, z) and makes everything that follows it start afresh. */
   function placeCar(x, z, yaw, withTraffic = true) {
+    if (!onFoot && exitSeq) { exitSeq = null; foot.letGo(); }
     place[0] = x; place[1] = groundHeight(x, z) + 0.03; place[2] = z;
     skids.lift();
     player.place(place, yaw);
@@ -1451,13 +1559,51 @@ export function createGame(deps) {
     waterTime = 0;
   }
 
+  /**
+   * A hand on a car door: works out the walk round to the *driver's* door (boarding.js) from whichever
+   * side he pressed F on, starts the clock with enough reach time for that walk, and tells an occupied
+   * car where its seat and door are so the driver climbs out of his own side rather than appearing on
+   * the pavement at the car's centre. Both arms belong to the door from here on.
+   */
+  function beginCarBoarding() {
+    boardTag = foot.near.tag === 'traffic' && streetCar && streetCar.active ? 'traffic' : 'own';
+    const c = boardTag === 'traffic' ? streetCar : null;
+    const cx = c ? c.x : player.pos[0], cy = c ? c.y : player.groundY, cz = c ? c.z : player.pos[2];
+    const cyaw = c ? c.yaw : player.vehicle.yaw;
+    const geo = c || fillOwnGeo();
+    const occupied = boardTag === 'traffic' && !!c.hadDriver;
+    boardPath = approachToDoor(foot.pos[0], foot.pos[2], cx, cz, cyaw, geo, 1);
+    // An empty car can be slid into from either door (as Ocean Drive does): from the passenger side or
+    // dead astern, opening the nearer door and sliding across beats jogging round the bumper. A car with
+    // a driver in it has to be taken at HIS door, because that is where the driver is.
+    if (!occupied) {
+      const passenger = approachToDoor(foot.pos[0], foot.pos[2], cx, cz, cyaw, geo, -1);
+      if (passenger.length + 0.2 < boardPath.length) boardPath = passenger;
+    }
+    boardSide = boardPath.side;
+    boardPath.x0 = foot.pos[0]; boardPath.z0 = foot.pos[2]; boardPath.cyaw = cyaw;
+    boardHandle = boardPath.length < 0.3;
+    const baseWindow = PHASES.empty.reach + (occupied ? PHASES.occupied.pull : 0);
+    const approach = approachSeconds(boardPath, baseWindow);
+    const seat = seatPoseFor(cx, cy, cz, cyaw, geo, [0, 0, 0]);
+    // Every car here is left-hand drive: an ejected driver always climbs out of his own (+1, left) door,
+    // even on the off chance his passenger door was nearer to the pavement.
+    const drv = doorPointFor(cx, cz, cyaw, geo, 1);
+    const doorY = groundHeight(drv[0], drv[1]) + 0.05;
+    boarding.begin(occupied, { x: foot.pos[0], y: foot.pos[1], z: foot.pos[2] },
+      awayFromCar(cx, cz, cyaw, 1), {
+        approach, carYaw: cyaw, seat, door: [drv[0], doorY, drv[1]],
+      });
+    foot.clearUpper();
+  }
+
   function handlePresses() {
     const driving = phase.name === 'driving' && transition.stage === 'none';
     if (input.consume('pause') && driving) game.pause();
     // Out of the car and back into it. Nothing about this is a menu: the door is the door, and the only
     // condition is that the car is nearly stopped, because a man stepping out of one at 40 m/s is a
     // casualty rather than a pedestrian.
-    if (input.consume('foot') && driving && !jail.jailed) {
+    if (input.consume('foot') && driving && !jail.jailed && !exitSeq) {
       // Whichever car his hand is on: his own, or one the street is holding out to him. foot.js has
       // measured both by the same rule and said which was nearer, so this is a reading, not a guess.
       if (onFoot) {
@@ -1466,27 +1612,26 @@ export function createGame(deps) {
         // definition -- he just left it.
         if (!boarding.active && foot.near) {
           if (foot.swimming) toast('Not from the water');
-          else {
-            boardTag = foot.near.tag === 'traffic' && streetCar && streetCar.active ? 'traffic' : 'own';
-            const c = boardTag === 'traffic' ? streetCar : null;
-            const cx = c ? c.x : player.pos[0], cz = c ? c.z : player.pos[2], cyaw = c ? c.yaw : player.vehicle.yaw;
-            const side = foot.near.side;
-            boarding.begin(boardTag === 'traffic' && !!c.hadDriver, { x: foot.pos[0], y: foot.pos[1], z: foot.pos[2] },
-              awayFromCar(cx, cz, cyaw, side));
-          }
+          else beginCarBoarding();
         } else if (!boarding.active && boatNear && boatDriven < 0) {
           boardTag = 'boat';
           boardBoat = boatNear.id;
+          boardPath = null; boardHandle = true;
+          foot.clearUpper();
           boarding.begin(false, { x: foot.pos[0], y: foot.pos[1], z: foot.pos[2] },
             awayFromCar(boatNear.x, boatNear.z, boatNear.yaw, 1));
         } else if (!boarding.active && planeNear && planeDriven < 0) {
           boardTag = 'plane';
           boardPlane = planeNear.id;
+          boardPath = null; boardHandle = true;
+          foot.clearUpper();
           boarding.begin(false, { x: foot.pos[0], y: foot.pos[1], z: foot.pos[2] },
             awayFromCar(planeNear.x, planeNear.z, planeNear.yaw, 1));
         } else if (!boarding.active && bikeNear && bikeDriven < 0) {
           boardTag = 'bike';
           boardBike = bikeNear.id;
+          boardPath = null; boardHandle = true;
+          foot.clearUpper();
           boarding.begin(false, { x: foot.pos[0], y: foot.pos[1], z: foot.pos[2] },
             awayFromCar(bikeNear.x, bikeNear.z, bikeNear.yaw, 1));
         }
@@ -1522,6 +1667,7 @@ export function createGame(deps) {
     // A door: the shopfront's from the pavement, and the same key is the only way out of the room.
     if (input.consume('shop') && driving) {
       if (jail.jailed) jail.payBail();
+      else if (boarding.active || exitSeq) { /* both hands are on a car door */ }
       else if (inShop) shops.leave();
       else if (!onFoot) toast('A shop is walked into, not driven into');
       else {
@@ -1530,12 +1676,12 @@ export function createGame(deps) {
         else toast('No shopfront within reach');
       }
     }
-    if (input.consume('weapon') && driving && !jail.jailed) {
+    if (input.consume('weapon') && driving && !jail.jailed && !boarding.active && !exitSeq) {
       if (!onFoot) toast('Guns are for the pavement');
       else if (gun.id) { gun.stow(); toast('Stowed'); }
       else { gun.equip('pistol'); toast('The .38 is in your hand'); }
     }
-    if (input.consume('camera') && driving) {
+    if (input.consume('camera') && driving && !exitSeq) {
       if (onFoot) { footFirst = !footFirst; camera.snap(); }
       else camera.nextMode();
     }
@@ -1554,7 +1700,7 @@ export function createGame(deps) {
       // it is a lift back onto its wheels, which is what the panel is asking him for. And in the car it
       // puts the car back on the road — only in the car, because an aeroplane's R is not the car's
       // business, and a boat's even less so.
-      if (onFoot) { if (gun.startReload() && foot.person) foot.person.role(gun.weapon.hands === 2 ? 'reload2' : 'reload', { once: true, upper: true }); }
+      if (onFoot) { if (!boarding.active && !exitSeq && gun.startReload() && foot.person) foot.person.role(gun.weapon.hands === 2 ? 'reload2' : 'reload', { once: true, upper: true }); }
       else if (bikeDriven >= 0 && bikes) {
         if (bikes.get(bikeDriven).bike.fallen) { bikes.right(bikeDriven); toast('Picked it up'); }
         else toast('It is still under you');
@@ -2073,13 +2219,13 @@ export function createGame(deps) {
         const hands = controls.throttle > 0 || controls.brake > 0 || controls.steer !== 0 || controls.handbrake > 0;
         // The autopilot drives a car, and a man on the pavement is not being driven: taken over here, his
         // own feet would answer to a route the machine is flying, which is how a walker ends up in the sea.
-        if (autopilotOn && !onFoot && !hands) {
+        if (autopilotOn && !onFoot && !exitSeq && !hands) {
           controls = autopilot.update(simDt, player.vehicle, traffic.sim.time, autoInput);
           if (autopilot.stuck) recoverToRoad();
         }
       }
       // The script's or the player's finger on the nitrous also counts while the autopilot steers.
-      const boost = phase.name === 'driving' && !onFoot ? nitrous.request(input.state.boost, controls.throttle, player.vehicle) : 0;
+      const boost = phase.name === 'driving' && !onFoot && !exitSeq ? nitrous.request(input.state.boost, controls.throttle, player.vehicle) : 0;
       if (onFoot) {
         // The man's own controls, and the car left parked behind him. The wheel is the strafe, the drag on
         // the picture is the neck, and Shift is the run: nothing here is remapped, because a pedestrian who
@@ -2091,28 +2237,30 @@ export function createGame(deps) {
         // A man in a cell has no legs to speak of: the yard owns him until a door opens.
         if (jail.jailed) { footIntent.forward = 0; footIntent.strafe = 0; footIntent.run = 0; footIntent.crouch = 0; }
         // A door in the hand holds the legs: the sequence owns the body until it is through it.
-        if (boarding.active) {
-          footIntent.forward = 0; footIntent.strafe = 0; footIntent.run = 0;
+        if (boarding.active || exitSeq) {
+          footIntent.forward = 0; footIntent.strafe = 0; footIntent.run = 0; footIntent.crouch = 0;
           footIntent.turn = 0; footIntent.pitch = 0;
         }
         // A car that is not his, if the street is holding one within reach. A man in a shop is not on
         // the street and has nothing to take; anywhere else the nearest car that is nearly stopped is
-        // offered, and foot.js picks between it and his own by distance alone.
+        // offered, and foot.js picks between it and his own by distance from their bodies.
         streetCar = !inShop ? traffic.nearestTo(foot.pos[0], foot.pos[2], BOARD_DISTANCE, BOARD_SPEED_LIMIT) : null;
         boatNear = null;
         planeNear = null;
         bikeNear = null;
         // A car that drove off mid-door takes the sequence with it, and the body back with it.
         if (boarding.active && boardTag === 'traffic' && (!streetCar || !streetCar.active)) {
-          boarding.cancel();
+          cancelDoor();
           if (foot.person) foot.person.visible(true);
           foot.play(null);
           toast('It drove off');
         }
-        foot.step(simDt, footIntent, player.vehicle ? {
-          x: player.pos[0], y: player.pos[1], z: player.pos[2],
-          yaw: player.vehicle.yaw, speed: player.vehicle.speed,
-        } : null, streetCar && streetCar.active ? streetCar : null);
+        const own = player.vehicle ? fillOwnGeo() : null;
+        if (own) {
+          own.x = player.pos[0]; own.y = player.pos[1]; own.z = player.pos[2];
+          own.yaw = player.vehicle.yaw; own.speed = player.vehicle.speed; own.tag = 'own';
+        }
+        foot.step(simDt, footIntent, own, streetCar && streetCar.active ? streetCar : null);
         // A gunwale within reach, when no car door is: the boat is offered on the same principle as
         // the car — close enough to touch, still enough to board.
         if (!boats && world.plan) {
@@ -2143,32 +2291,37 @@ export function createGame(deps) {
         vitals.tick(simDt, wanted.stars > 0);
         // The door sequence: events at the seams, and the car at the end of them.
         for (const ev of boarding.step(simDt)) {
-          if (ev === 'reach') foot.play('interact');
+          if (ev === 'reach') foot.play(boardHandle ? 'interact' : 'walk', { once: boardHandle });
           else if (ev === 'pull' && audio) audio.door(true);
           else if (ev === 'hide') {
-            // The body commits to the seat: the sit begins at the door and the arc below carries it
-            // in, so the frame it disappears is a frame it is already inside the car.
-            foot.play('sitdown');
-            const seams = boarding.occupied ? SEAMS.occupied : SEAMS.empty;
-            const c = boardTag === 'traffic' && streetCar && streetCar.active ? streetCar
-              : boardTag === 'boat' && boats && boats.get(boardBoat) ? boats.get(boardBoat).boat
+            // The body commits to the seat: the sit begins at the driver's door and the arc below carries
+            // it in and down into the footwell, so the frame it disappears it is already inside the car.
+            foot.play('sitdown', { once: true });
+            foot.clearUpper();
+            const seams = boarding.seams;
+            const isCar = boardTag === 'own' || boardTag === 'traffic';
+            let cx = player.pos[0], cy = player.groundY, cz = player.pos[2], cyaw = player.vehicle ? player.vehicle.yaw : 0;
+            let seat;
+            if (isCar) {
+              const street = boardTag === 'traffic' && streetCar && streetCar.active ? streetCar : null;
+              if (street) { cx = street.x; cy = street.y; cz = street.z; cyaw = street.yaw; }
+              seat = seatPoseFor(cx, cy, cz, cyaw, street || fillOwnGeo(), [0, 0, 0]);
+            } else {
+              const c = boardTag === 'boat' && boats && boats.get(boardBoat) ? boats.get(boardBoat).boat
                 : boardTag === 'plane' && planes && planes.get(boardPlane) ? planes.get(boardPlane).plane
                   : boardTag === 'bike' && bikes && bikes.get(boardBike) ? bikes.get(boardBike).bike : null;
-            const cyaw = c ? c.yaw : (player.vehicle ? player.vehicle.yaw : 0);
-            const cx = c ? c.pos[0] : player.pos[0], cz = c ? c.pos[2] : player.pos[2];
-            // Where the body ends up is boarding.js's business: the driver's seat is on the car's left
-            // because every car here is left-hand drive and furnished that way, the pilot's is on the
-            // left because that is the seat and the door, and a saddle is on the centreline. The player's
-            // own car says where its driver's eye is; a car taken off the street has no model to ask.
-            const seat = seatFor(boardTag, cx, cz, cyaw,
-              boardTag === 'own' && player.model && player.model.anchors ? player.model.anchors.driverEye : null);
-            const dx = foot.pos[0] - cx, dz = foot.pos[2] - cz;
-            const dl = Math.hypot(dx, dz) || 1;
+              if (c) { cx = c.pos[0]; cz = c.pos[2]; cyaw = c.yaw; }
+              const flat = seatFor(boardTag, cx, cz, cyaw, null);
+              seat = [flat[0], foot.pos[1], flat[1]];
+            }
+            // The bulge swings out of whichever door he opened (`boardSide`) rather than towards wherever
+            // the camera happened to be looking when the door was opened.
             boardArc = {
-              x0: foot.pos[0], z0: foot.pos[2], yaw0: foot.yaw,
+              x0: foot.pos[0], y0: foot.pos[1], z0: foot.pos[2], yaw0: foot.yaw,
               seat, yaw1: cyaw, t0: boarding.t, t1: seams.seated,
-              outx: dx / dl, outz: dz / dl,
+              outx: Math.cos(cyaw) * boardSide, outz: -Math.sin(cyaw) * boardSide,
             };
+            boardPath = null;
             if (audio) audio.door(true);
           } else if (ev === 'seated') {
             // A motorcycle is ridden rather than sat inside, so its rider stays on screen: the body is the
@@ -2184,26 +2337,49 @@ export function createGame(deps) {
             else climbIn();
           }
         }
-        // The arc into the seat: a quadratic ease from the door to the seat with a bulge outwards,
-        // because a body getting into a car goes around the door, not through it.
+        // Round to the driver's door first: a man who pressed F on the passenger side walks round the
+        // nearer end of the car rather than gliding through its seats to reach the wheel.
+        if (boarding.active && !boardArc && boardPath) {
+          // Finish the walk at the handle (`reachSeconds`), when the door opens — not stretched across
+          // the whole driver pull as well, which would turn a metre's walk into a slow glide.
+          const window = Math.max(1e-4, boarding.reachSeconds - 0.08);
+          const travelled = boardPath.length * clamp(boarding.t / window, 0, 1);
+          sampleApproach(boardPath.x0, boardPath.z0, boardPath.points, travelled, boardPath.cyaw, boardWalk);
+          if (boardWalk.remaining > 0.08) {
+            if (!foot.role || foot.role.name !== 'walk') foot.play('walk');
+            foot.pos[0] = boardWalk.x; foot.pos[2] = boardWalk.z;
+            foot.pos[1] = groundHeight(boardWalk.x, boardWalk.z) + 0.05;
+            foot.yaw = boardWalk.yaw; foot.look.yaw = boardWalk.yaw;
+          } else {
+            // At the handle, facing into the car across the sill he opened; from here he turns forward.
+            const into = awayFromCar(0, 0, boardPath.cyaw, -boardSide);
+            if (!boardHandle) { boardHandle = true; foot.play('interact', { once: true }); }
+            foot.yaw += angleDelta(foot.yaw, into) * Math.min(1, simDt * 12);
+            foot.look.yaw = foot.yaw;
+          }
+          if (foot.person) foot.person.place(foot.pos[0], foot.pos[1], foot.pos[2], foot.yaw);
+        }
+        // The arc into the seat: a smoothstep from the door to the footwell with a bulge out of the open
+        // door, dropping in height as the sit-down clip bends his knees so his head ducks under the roof.
         if (boarding.active && boardArc && foot.person) {
-          const u = Math.max(0, Math.min(1, (boarding.t - boardArc.t0) / Math.max(1e-4, boardArc.t1 - boardArc.t0)));
+          const u = clamp((boarding.t - boardArc.t0) / Math.max(1e-4, boardArc.t1 - boardArc.t0), 0, 1);
           const e = u * u * (3 - 2 * u);
-          const bulge = Math.sin(Math.PI * u) * 0.22;
+          const bulge = Math.sin(Math.PI * u) * 0.18;
           const px = lerp(boardArc.x0, boardArc.seat[0], e) + boardArc.outx * bulge;
-          const pz = lerp(boardArc.z0, boardArc.seat[1], e) + boardArc.outz * bulge;
+          const py = lerp(boardArc.y0, boardArc.seat[1], smoothstep(0.1, 1, u));
+          const pz = lerp(boardArc.z0, boardArc.seat[2], e) + boardArc.outz * bulge;
           const yaw = boardArc.yaw0 + angleDelta(boardArc.yaw0, boardArc.yaw1) * e;
-          foot.pos[0] = px; foot.pos[2] = pz; foot.yaw = yaw;
-          foot.person.place(px, foot.pos[1], pz, yaw);
+          foot.pos[0] = px; foot.pos[1] = py; foot.pos[2] = pz; foot.yaw = yaw; foot.look.yaw = yaw;
+          foot.person.place(px, py, pz, yaw);
         }
         // The stance: a drawn gun is held, not carried, and the hold rides over the legs (upper body
         // only) so a man can walk his shot up the street. Two-handed guns get their own clips.
-        if (gun.armed && foot.person && !foot.swimming && !boarding.active) {
+        if (gun.armed && foot.person && !foot.swimming && !boarding.active && !exitSeq) {
           foot.person.role(gun.weapon.hands === 2 ? 'aim2' : 'aim', { upper: true });
         }
         // The trigger is held, not tapped: the gun's own cooldown is what sets the rate, so a held Space
         // empties a machine pistol and taps a pistol one at a time with the same code.
-        if (controls.handbrake > 0.5) pullTrigger(simDt); else gun.advance(simDt);
+        if (controls.handbrake > 0.5 && !boarding.active && !exitSeq) pullTrigger(simDt); else gun.advance(simDt);
         if (inShop) {
           // The walls are drawn, and here they are the rule: a room with no colliders of its own would let a
           // man walk out of a shop and into the sea without ever opening a door.
@@ -2216,8 +2392,11 @@ export function createGame(deps) {
           drySpot[0] = foot.pos[0]; drySpot[1] = foot.pos[1]; drySpot[2] = foot.pos[2];
         }
       } else if (planeDriven < 0 && bikeDriven < 0) {
-        player.drive(controls, boost);
+        player.drive(exitSeq ? PARKED_INPUT : controls, boost);
       }
+      // Climbing out of a car: Phase A runs while `onFoot` is still false (chase camera, car held on its
+      // brakes) and hands him to `standUp` with a camera swing when his feet reach the pavement.
+      stepExit(simDt);
       if (planes) {
         planes.step(simDt, planeDriven, planeDriven >= 0 ? cockpit(simDt, controls, planes.get(planeDriven).plane) : null);
       }
@@ -2306,11 +2485,10 @@ export function createGame(deps) {
       } else {
         player.update(simDt, env.sunElevation, weather.rain, cameraDistance, weather.fog);
       }
-      refreshSubject();
-      camera.update(simDt, onFoot ? footSubject : subject);
-      if (boatDriven >= 0 && boats) {
-        // Astern and above the wake: the chase arm's car assumptions are no good to a hull, so the
-        // boat gets the free camera held by hand, one springless frame at a time.
+      // Boats, aeroplanes and motorcycles frame themselves in 'free': placed BEFORE camera.update so the
+      // view matrix, forward vector and motion vectors of this frame agree with this frame's eye (placing
+      // after update left `view` a frame behind the hull), and so `blendFrom` swings onto them on boarding.
+      if (!onFoot && boatDriven >= 0 && boats) {
         const b = boats.get(boatDriven).boat;
         const back = 7.5 + Math.min(4, b.speed * 0.22);
         camera.place(
@@ -2318,8 +2496,7 @@ export function createGame(deps) {
           [b.pos[0] + Math.sin(b.yaw) * 2, b.pos[1] + 0.7, b.pos[2] + Math.cos(b.yaw) * 2],
           1.05,
         );
-      }
-      if (planeDriven >= 0 && planes) {
+      } else if (!onFoot && planeDriven >= 0 && planes) {
         // Behind the tail and above the wing, in the aeroplane's own frame: the horizon rolls with the
         // wings, which is the only way a bank reads as a bank from behind rather than as the whole world
         // going crooked. The pitch is taken at a fraction of the real one so that a dive does not put the
@@ -2334,8 +2511,7 @@ export function createGame(deps) {
           [p.pos[0] + ax.forward[0] * 8, p.pos[1] + ax.forward[1] * 8 + 0.6, p.pos[2] + ax.forward[2] * 8],
           1.02,
         );
-      }
-      if (bikeDriven >= 0 && bikes) {
+      } else if (!onFoot && bikeDriven >= 0 && bikes) {
         const bk = bikes.get(bikeDriven).bike;
         const ax = basisFromAttitude(bk.yaw, bk.pitch * 0.6, bk.lean * 0.4, camBasis);
         const back = 4.6 + Math.min(2.6, bk.speed * 0.05), up = 1.9 + Math.min(0.8, bk.speed * 0.012);
@@ -2346,6 +2522,11 @@ export function createGame(deps) {
           [bk.pos[0] + ax.forward[0] * 3.4, bk.pos[1] + 1.1, bk.pos[2] + ax.forward[2] * 3.4],
           1.02,
         );
+      }
+      refreshSubject();
+      camera.update(simDt, onFoot ? footSubject : subject);
+      if (bikeDriven >= 0 && bikes) {
+        const bk = bikes.get(bikeDriven).bike;
         // The rider, on the saddle and leaning with the machine: a body placed upright on a bike that is
         // forty degrees over is the one thing that gives the whole idea away.
         if (foot.person) {
@@ -2453,22 +2634,36 @@ export function createGame(deps) {
         hudStatus.jail = jail.snapshot();
         const watch = witness.seen(player.pos[0], player.pos[2]);
         hudStatus.watch = watch.zone ? { kind: watch.zone.kind, camera: watch.camera, people: watch.people } : null;
-        hudStatus.foot = onFoot ? {
-          onFoot: true, gun: gun.weapon ? gun.weapon.name : null, magazine: gun.inMagazine, reserve: gun.reserve,
-          state: gun.state, stamina: foot.stamina, out: foot.out, boarding: !!foot.near || boarding.active,
-          health: vitals.health, oxygen: vitals.oxygen, swimming: foot.swimming, submerged: foot.submerged,
-          dead: vitals.dead,
-          boat: boatDriven >= 0 ? (boats.get(boatDriven).name) : (boatNear ? boatNear.name : null),
-          plane: planeDriven >= 0 ? (planes.get(planeDriven).name) : (planeNear ? planeNear.name : null),
-          bike: bikeDriven >= 0 ? (bikes.get(bikeDriven).name) : (bikeNear ? bikeNear.name : null),
-          door: inShop ? (shopSaid || 'E for the door')
-            : boarding.active ? (boarding.phase === 'pull' ? 'Getting him out' : 'Getting in')
-              : boatNear && !foot.near ? 'F for the boat'
-                : planeNear && !foot.near ? 'F for the aeroplane'
-                  : bikeNear && !foot.near ? 'F for the motorcycle'
-                : gun.weapon && gun.needReload ? 'R for a magazine'
-                : !onFoot && shopNear ? 'E for the shop' : null,
-        } : (foot.near ? { onFoot: false, boarding: false, door: 'F to get out' } : null);
+        if (onFoot) {
+          const busy = boarding.active || !!exitSeq;
+          const taking = !!(foot.near && foot.near.tag === 'traffic' && streetCar && streetCar.active);
+          footHud.onFoot = true;
+          footHud.gun = gun.weapon ? gun.weapon.name : null; footHud.magazine = gun.inMagazine; footHud.reserve = gun.reserve;
+          footHud.state = gun.state; footHud.stamina = foot.stamina; footHud.out = foot.out;
+          footHud.busy = busy; footHud.boarding = !busy && !!foot.near; footHud.taken = taking;
+          footHud.near = true;
+          footHud.pos = foot.pos; footHud.yaw = foot.yaw; footHud.lookYaw = foot.look.yaw; footHud.speed = foot.moving;
+          footHud.health = vitals.health; footHud.oxygen = vitals.oxygen;
+          footHud.swimming = foot.swimming; footHud.submerged = foot.submerged; footHud.dead = vitals.dead;
+          footHud.door = inShop ? (shopSaid || 'E for the door')
+            : exitSeq ? 'Getting out'
+              : boarding.active ? (boarding.phase === 'pull' ? 'Getting him out' : 'Getting in')
+                : boatNear && !foot.near ? 'F for the boat'
+                  : planeNear && !foot.near ? 'F for the aeroplane'
+                    : bikeNear && !foot.near ? 'F for the motorcycle'
+                      : !busy && gun.weapon && gun.needReload ? 'R for a magazine'
+                        : !busy && shopNear ? 'E for the shop' : null;
+          hudStatus.foot = footHud;
+        } else if (boatDriven >= 0 || planeDriven >= 0 || bikeDriven >= 0) {
+          footHud.onFoot = false; footHud.busy = false; footHud.boarding = false; footHud.near = false;
+          footHud.door = boatDriven >= 0 ? 'F over the side' : planeDriven >= 0 ? 'F to climb out' : 'F to get off';
+          hudStatus.foot = footHud;
+        } else if (exitSeq) {
+          footHud.onFoot = false; footHud.busy = true; footHud.boarding = false; footHud.near = false; footHud.door = 'Getting out';
+          hudStatus.foot = footHud;
+        } else {
+          hudStatus.foot = null;
+        }
         if (!onFoot && !radio.playing) radio.start();
         if (onFoot && radio.playing) radio.stop();
         if (radio.playing) radio.tick(0.42);
@@ -2540,6 +2735,12 @@ export function createGame(deps) {
           if (line !== raceSaid) {
             raceSaid = line;
             if (line) toast(line);
+          }
+          // The touch flag follows the offer itself, not whether the toast's wording happened to change
+          // (two kerbs of the same tier print the same line, and a finished race clears the offer).
+          const tierId = near ? near.tier.id : null;
+          if (tierId !== raceTouched) {
+            raceTouched = tierId;
             ui.touchOffer(near);
           }
         }
@@ -2560,7 +2761,30 @@ export function createGame(deps) {
 
       // The world follows the camera on the street, and in the garage the car waiting up there.
       world.update(inGarage ? player.pos : camera.position, dt);
-      if (phase.name === 'driving') hud.update(simDt, player, clock.timeOfDay, controls.handbrake, nitrous, hudStatus);
+      if (phase.name === 'driving') {
+        // The touch layer swaps between pedals and walking controls, relabels them for boats and
+        // aeroplanes, and lights Enter / Shop / Bail only when the street is offering one. touch.js
+        // diffs every field and touches no DOM on a frame where none changed.
+        touchCtx.mode = onFoot ? 'foot'
+          : boatDriven >= 0 ? 'boat' : planeDriven >= 0 ? 'plane' : bikeDriven >= 0 ? 'bike' : 'car';
+        touchCtx.busy = boarding.active || !!exitSeq;
+        touchCtx.armed = gun.armed;
+        touchCtx.reload = !!(gun.armed && gun.needReload);
+        touchCtx.swimming = onFoot && foot.swimming;
+        touchCtx.enter = !onFoot
+          ? (boatDriven >= 0 ? 'Over side' : planeDriven >= 0 ? 'Climb out' : bikeDriven >= 0 ? 'Get off' : 'Exit')
+          : exitSeq ? 'Getting out'
+            : boarding.active ? 'Getting in'
+              : jail.jailed || inShop ? ''
+                : foot.near ? (foot.near.tag === 'traffic' && streetCar && streetCar.active && streetCar.hadDriver ? 'Take' : 'Enter')
+                  : boatNear ? 'Board' : planeNear ? 'Fly' : bikeNear ? 'Ride' : '';
+        touchCtx.canExit = !onFoot && (boatDriven >= 0 || bikeDriven >= 0
+          ? true : planeDriven >= 0 ? true : Math.abs(player.forwardSpeed || 0) < 2.2);
+        touchCtx.use = jail.jailed ? 'Bail' : inShop ? 'Leave' : onFoot && shopNear ? 'Shop' : '';
+        touchCtx.fallen = bikeDriven >= 0 && !!bikes && !!bikes.get(bikeDriven).bike.fallen;
+        if (typeof ui.touchContext === 'function') ui.touchContext(touchCtx);
+        hud.update(simDt, player, clock.timeOfDay, controls.handbrake, nitrous, hudStatus);
+      }
       if (audio) {
         sampleSurroundings(simDt);
         feedAudio(simDt);

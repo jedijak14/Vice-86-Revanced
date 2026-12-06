@@ -61,6 +61,11 @@ const PATHS = {
   plane: 'M12 2.6c.9 0 1.5 1.7 1.5 3.8v3.1l7.4 4.3v2.1L13.5 14v4.3l2.6 1.9v1.5L12 20.5l-4.1 1.2v-1.5l2.6-1.9V14L3.1 15.9v-2.1l7.4-4.3V6.4c0-2.1.6-3.8 1.5-3.8Z',
   // A motorcycle from the side: two wheels, the frame between them, and a bar over the front.
   bike: 'M5.4 13.4a3.7 3.7 0 1 0 0 7.4 3.7 3.7 0 0 0 0-7.4ZM18.6 13.4a3.7 3.7 0 1 0 0 7.4 3.7 3.7 0 0 0 0-7.4ZM5.4 17.1h5.2l3.4-4.5h3.1M10.6 17.1l2.7-6.6M14.1 6.2h2.7l1.5 3.4M8.3 10.5h3.4',
+  // Touch controls: an aeroplane's stick and throttle steps, a fresh magazine, and a car door.
+  chevronUp: 'M5.5 14.5 12 8l6.5 6.5',
+  chevronDown: 'M5.5 9.5 12 16l6.5-6.5',
+  reload: 'M19 12a7 7 0 1 1-2.1-5M19 3.8V8h-4.2',
+  door: 'M4 20h16M7 20V4.5h10V20M13.6 12.2h.1M17 9h3.5M17 15h3.5',
 };
 
 export const ICON_NAMES = Object.freeze(Object.keys(PATHS));

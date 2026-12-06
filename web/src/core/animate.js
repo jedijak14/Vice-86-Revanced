@@ -345,6 +345,7 @@ export class Player {
     this.blend = 0;                    // 0..1 cross-fade between the previous clip and the new one
     this.previous = null;
     this._syncFade = false;            // previous and main are both strides: fade them at the same cycle phase
+    this.mainOnce = false;             // a one-shot full-body clip holds its last frame instead of looping
     this._fadeSeconds = 0.22;
     /** Radians of forward lean at the hips, set by whoever owns the body: a runner leans, a walker barely. */
     this.lean = 0;
@@ -357,11 +358,11 @@ export class Player {
    * Switch the body's locomotion. Same clip and no stride change is a no-op, which is what keeps a
    * pedestrian who wobbles between walk and run from restarting the cycle every frame.
    */
-  play(name, { stride = null, restart = false } = {}) {
+  play(name, { stride = null, restart = false, once = false } = {}) {
     const clip = name ? this.byName.get(name) || null : null;
     const wasStride = this.stride > 0;
     if (stride !== null) this.stride = stride;
-    if (this.main && clip && this.main.name === clip.name && !restart) return this;
+    if (this.main && clip && this.main.name === clip.name && !restart) { this.mainOnce = !!once; return this; }
     this.previous = this.main;
     this.blend = this.main && clip ? 0 : 1;
     // Walking_A is 1.0417 s and Running_A 0.7917 s: sampled at the same second during a crossfade they
@@ -370,6 +371,7 @@ export class Player {
     this._syncFade = !!(this.main && clip && this.main.duration > 0 && clip.duration > 0 && wasStride && this.stride > 0);
     if (this._syncFade) this.time = ((this.time % this.main.duration) / this.main.duration) * clip.duration;
     this.main = clip;
+    this.mainOnce = !!once;
     if (restart || !clip) { this.time = 0; this._syncFade = false; }
     return this;
   }
@@ -401,6 +403,11 @@ export class Player {
       this.time += this.stride > 0 && this.main.duration > 0
         ? (metres / this.stride) * (this.main.duration || 1)
         : dt;
+      // Sit down, stand up, a reach for a handle: sampleClip wraps time modulo duration, which is right
+      // for a walk and wrong for a one-shot — a man who reached for a door did not reach for it twice.
+      if (this.mainOnce && this.main.duration > 0 && this.time >= this.main.duration) {
+        this.time = Math.max(0, this.main.duration - 1e-4);
+      }
     }
     if (this.over) {
       this.overTime += dt;
