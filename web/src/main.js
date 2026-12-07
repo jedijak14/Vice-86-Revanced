@@ -1,4 +1,4 @@
-// VICE '86 entry point: the boot sequence.
+// VICE '86 Revanced entry point: the boot sequence.
 //
 // Order: UI shell and settings, renderer (which tells what the device can do), physics, then
 // the world, the vehicle models and the texture atlas side by side, the game on top of them,
@@ -98,7 +98,7 @@ export async function boot(env) {
     if (game) game.phase.to('error');
     if (audio) audio.suspend();
     // The one place a console error is wanted: a fatal error must be findable in the console too.
-    consoleError.call(win.console, `VICE '86 stopped while ${where}:`, error);
+    consoleError.call(win.console, `VICE '86 Revanced stopped while ${where}:`, error);
     const title = `The game stopped while ${where}`;
     if (ui) {
       ui.error(title, error);

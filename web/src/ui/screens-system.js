@@ -118,7 +118,7 @@ const KNOWN_ERRORS = [
   {
     pattern: /webgl\s*2|webgl2|rendering context|float (?:render )?targets?|color_buffer_float|hardware acceleration/i,
     title: 'This browser cannot start the 3D renderer',
-    summary: "VICE '86 draws with WebGL 2, which this browser or device is not providing.",
+    summary: "VICE '86 Revanced draws with WebGL 2, which this browser or device is not providing.",
     steps: [
       'Update the browser to a current version of Chrome, Edge, Firefox or Safari.',
       "Turn on hardware acceleration (graphics acceleration) in the browser's settings and restart it.",
